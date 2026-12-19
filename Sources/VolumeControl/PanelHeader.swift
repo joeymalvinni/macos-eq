@@ -144,7 +144,7 @@ struct BoostControl: View {
     .popover(isPresented: $editing, arrowEdge: .bottom) { popover }
   }
 
-  private var popover: some View {
+  var popover: some View {
     VStack(spacing: 8) {
       HStack {
         Text("Boost").fontWeight(.medium)
@@ -153,10 +153,11 @@ struct BoostControl: View {
         Text(String(format: "%+.1f dB", eq.settings.boostDB)).foregroundStyle(.secondary)
           .monospacedDigit()
       }
+      // Round in the binding. A stepped slider draws 401 overlapping tick marks.
       Slider(
         value: Binding(
           get: { Double(eq.boostPercent) }, set: { eq.setBoost(percent: Int($0.rounded())) }),
-        in: Double(Self.range.lowerBound)...Double(Self.range.upperBound), step: 1
+        in: Double(Self.range.lowerBound)...Double(Self.range.upperBound)
       ).accessibilityLabel("Boost percentage")
       HStack {
         Button("\(Self.range.lowerBound)%") { eq.setBoost(percent: Self.range.lowerBound) }

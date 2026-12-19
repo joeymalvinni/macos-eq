@@ -1,9 +1,33 @@
 import AppKit
+import SwiftUI
 import XCTest
 
 @testable import VolumeControl
 
 final class LayoutTests: XCTestCase {
+  @MainActor func testBoostSliderHasNoTickMarksAndRoundsToWholePercent() throws {
+    _ = NSApplication.shared
+    let model = AppModel(audio: FakeAudioSystem(), defaults: nil)
+    let host = NSHostingView(rootView: BoostControl(model: model).popover.fixedSize())
+    let window = NSWindow(
+      contentRect: NSRect(origin: .zero, size: host.fittingSize), styleMask: .borderless,
+      backing: .buffered, defer: false)
+    window.contentView = host
+    window.layoutIfNeeded()
+
+    func findSlider(in view: NSView) -> NSSlider? {
+      if let slider = view as? NSSlider { return slider }
+      return view.subviews.lazy.compactMap { findSlider(in: $0) }.first
+    }
+    let slider = try XCTUnwrap(findSlider(in: host))
+    XCTAssertEqual(slider.numberOfTickMarks, 0)
+    // SwiftUI can normalize the native slider's range to 0...1.
+    let fraction = (123.7 - 100) / 400
+    slider.doubleValue = slider.minValue + fraction * (slider.maxValue - slider.minValue)
+    slider.sendAction(slider.action, to: slider.target)
+    XCTAssertEqual(model.eq.boostPercent, 124)
+  }
+
   func testGraphGeometryRoundTrips() {
     let geometry = GraphGeometry(
       size: CGSize(width: 436, height: 171), frequencies: 20...20000, scaleDB: 12)

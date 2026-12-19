@@ -7,28 +7,28 @@ final class CurveTests: XCTestCase {
   func testEditorOnlyOpensForExplicitSelection() async throws {
     try await MainActor.run {
       let player = Player(defaults: nil)
-      XCTAssertNil(player.selected)
-      player.setBands(Player.presets[0].bands)
-      XCTAssertNil(player.selected)
-      player.add(hz: 850, level: 2)
-      XCTAssertEqual(player.selectedBand?.hz, 850)
-      XCTAssertEqual(try XCTUnwrap(player.curve).response(850), 2, accuracy: 0.06)
-      player.remove()
-      XCTAssertNil(player.selected)
-      XCTAssertEqual(player.settings.bands, Player.presets[0].bands)
+      XCTAssertNil(player.eq.selected)
+      player.eq.setBands(EQDocument.presets[0].bands)
+      XCTAssertNil(player.eq.selected)
+      player.eq.add(hz: 850, level: 2)
+      XCTAssertEqual(player.eq.selectedBand?.hz, 850)
+      XCTAssertEqual(try XCTUnwrap(player.eq.curve).response(850), 2, accuracy: 0.06)
+      player.eq.removeSelected()
+      XCTAssertNil(player.eq.selected)
+      XCTAssertEqual(player.eq.settings.bands, EQDocument.presets[0].bands)
     }
   }
 
   func testIEMSelectionChangesDisplayedResponse() async throws {
     try await MainActor.run {
       let player = Player(defaults: nil)
-      player.setBands([Band(.lowShelf, 104, -5.1, 1)])
-      player.setProfile(nil)
-      let before = try XCTUnwrap(player.curve).response(80)
+      player.eq.setBands([Band(.lowShelf, 104, -5.1, 1)])
+      player.eq.setProfile(nil)
+      let before = try XCTUnwrap(player.eq.curve).response(80)
       for profile in [Profile.zero3, .chu2, .chu3] {
-        player.setProfile(profile)
-        let change = try XCTUnwrap(player.curve).response(80) - before
-        let expected = try player.settings.plan(rate: player.rate).response(80) - before
+        player.eq.setProfile(profile)
+        let change = try XCTUnwrap(player.eq.curve).response(80) - before
+        let expected = try player.eq.settings.plan(rate: player.eq.rate).response(80) - before
         XCTAssertEqual(change, expected, accuracy: 0.01, profile.name)
       }
     }
@@ -37,36 +37,36 @@ final class CurveTests: XCTestCase {
   func testIndependentComparisonsKeepPreampAndEdits() async throws {
     try await MainActor.run {
       let player = Player(defaults: nil)
-      player.setProfile(.zero3)
-      player.setBands([Band(.lowShelf, 104, -5.1, 1)])
-      player.setBoost(125)
-      let original = player.settings
-      let full = try XCTUnwrap(player.curve)
+      player.eq.setProfile(.zero3)
+      player.eq.setBands([Band(.lowShelf, 104, -5.1, 1)])
+      player.eq.setBoost(125)
+      let original = player.eq.settings
+      let full = try XCTUnwrap(player.eq.curve)
       var personal = Settings()
       personal.bands = original.bands
-      let eq = try personal.plan(rate: player.rate)
+      let eq = try personal.plan(rate: player.eq.rate)
       for (e, i) in [(true, false), (false, true), (false, false), (true, true)] {
-        player.compare(eq: e, iem: i)
-        let curve = try XCTUnwrap(player.curve)
+        player.eq.compare(eq: e, iem: i)
+        let curve = try XCTUnwrap(player.eq.curve)
         XCTAssertEqual(curve.preamp, full.preamp)
         XCTAssertEqual(curve.left, full.left)
-        XCTAssertEqual(player.settings, original)
+        XCTAssertEqual(player.eq.settings, original)
         for hz in [40.0, 80, 104, 800, 2200, 10000] {
           let expected = (e ? eq.response(hz) : 0) + (i ? full.response(hz) - eq.response(hz) : 0)
           XCTAssertEqual(curve.response(hz), expected, accuracy: 0.001)
         }
       }
-      XCTAssertEqual(player.span, 12)
-      player.compare(eq: false, iem: false)
-      player.edit(0) { $0.db = -4 }
-      XCTAssertTrue(player.eqEnabled)
-      XCTAssertFalse(player.iemEnabled)
-      player.setProfile(.chu2)
-      XCTAssertTrue(player.iemEnabled)
+      XCTAssertEqual(player.eq.span, 12)
+      player.eq.compare(eq: false, iem: false)
+      player.eq.edit(0) { $0.db = -4 }
+      XCTAssertTrue(player.eq.eqEnabled)
+      XCTAssertFalse(player.eq.iemEnabled)
+      player.eq.setProfile(.chu2)
+      XCTAssertTrue(player.eq.iemEnabled)
       player.stop()
-      XCTAssertEqual(player.boost, 100)
+      XCTAssertEqual(player.eq.boost, 100)
       XCTAssertEqual(
-        try XCTUnwrap(player.curve).left, try player.settings.plan(rate: player.rate).left)
+        try XCTUnwrap(player.eq.curve).left, try player.eq.settings.plan(rate: player.eq.rate).left)
     }
   }
 }
@@ -75,12 +75,12 @@ final class PlayerFailureTests: XCTestCase {
   func testFailedEditKeepsSelectionAndReportsWarning() async throws {
     try await MainActor.run {
       let player = Player(defaults: nil)
-      player.setProfile(nil)
-      player.setBands([Band(.peak, 1000, 3, 1)], select: 0)
+      player.eq.setProfile(nil)
+      player.eq.setBands([Band(.peak, 1000, 3, 1)], select: 0)
       // An edit the engine cannot accept must not change the bands or selection.
-      player.setBands([Band(.peak, 1000, 99, 1)], select: nil)
-      XCTAssertEqual(player.selected, 0)
-      XCTAssertEqual(player.settings.bands, [Band(.peak, 1000, 3, 1)])
+      player.eq.setBands([Band(.peak, 1000, 99, 1)], select: nil)
+      XCTAssertEqual(player.eq.selected, 0)
+      XCTAssertEqual(player.eq.settings.bands, [Band(.peak, 1000, 3, 1)])
       XCTAssertNotNil(player.warning)
     }
   }
@@ -101,7 +101,7 @@ final class PlayerFailureTests: XCTestCase {
       }
       let player = Player(defaults: defaults)
       XCTAssertTrue(player.warning?.contains("Couldn't load the saved EQ") == true)
-      XCTAssertNotEqual(player.settings.bands, broken.bands)
+      XCTAssertNotEqual(player.eq.settings.bands, broken.bands)
     }
   }
 }

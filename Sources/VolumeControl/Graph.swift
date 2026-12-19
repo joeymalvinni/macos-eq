@@ -57,6 +57,7 @@ struct Graph: NSViewRepresentable {
 
 final class Plot: NSView {
   let model: Player
+  private var eq: EQDocument { model.eq }
   private var drag: (index: Int, start: NSPoint, band: Band)?
   private var hover: Int?
   override var isFlipped: Bool { true }
@@ -79,24 +80,24 @@ final class Plot: NSView {
   private var rect: NSRect {
     graphRect(bounds.size)
   }
-  private var octaves: Double { log2(model.maxHz / 20) }
+  private var octaves: Double { log2(eq.maxHz / 20) }
   private func x(_ f: Double) -> Double { rect.minX + rect.width * log2(f / 20) / octaves }
   private func frequency(_ x: Double) -> Double {
-    min(model.maxHz, max(20, 20 * pow(2, octaves * (x - rect.minX) / rect.width))).rounded()
+    min(eq.maxHz, max(20, 20 * pow(2, octaves * (x - rect.minX) / rect.width))).rounded()
   }
-  private func level(_ y: Double) -> Double { (rect.midY - y) * 2 * model.span / rect.height }
+  private func level(_ y: Double) -> Double { (rect.midY - y) * 2 * eq.span / rect.height }
   private func y(_ f: Double) -> Double {
-    rect.midY - (model.curve?.response(f) ?? 0) * rect.height / (2 * model.span)
+    rect.midY - (eq.curve?.response(f) ?? 0) * rect.height / (2 * eq.span)
   }
   private func position(_ b: Band) -> NSPoint {
     // Bands above the plotted range (e.g. skipped above Nyquist) sit at the right edge.
-    let hz = min(b.hz, model.maxHz)
+    let hz = min(b.hz, eq.maxHz)
     return NSPoint(x: x(hz), y: min(rect.maxY, max(rect.minY, y(hz))))
   }
   private func hit(_ p: NSPoint) -> Int? {
     var best: Int?
     var distance = 13.0
-    for (i, b) in model.settings.bands.enumerated() {
+    for (i, b) in eq.settings.bands.enumerated() {
       let pt = position(b)
       let d = hypot(pt.x - p.x, pt.y - p.y)
       if d < distance {
@@ -125,8 +126,8 @@ final class Plot: NSView {
   override func draw(_ dirtyRect: NSRect) {
     guard let ctx = NSGraphicsContext.current?.cgContext else { return }
     let grid = NSBezierPath()
-    for f in [20.0, 60, 200, 600, 2000, 6000, 20000] where f <= model.maxHz {
-      if f > 20 && f < model.maxHz {
+    for f in [20.0, 60, 200, 600, 2000, 6000, 20000] where f <= eq.maxHz {
+      if f > 20 && f < eq.maxHz {
         grid.move(to: NSPoint(x: x(f), y: rect.minY))
         grid.line(to: NSPoint(x: x(f), y: rect.maxY))
       }
@@ -143,7 +144,7 @@ final class Plot: NSView {
     ctx.addLine(to: CGPoint(x: rect.maxX, y: rect.midY))
     ctx.strokePath()
     ctx.setLineDash(phase: 0, lengths: [])
-    if let reference = model.reference {
+    if let reference = eq.reference {
       ctx.saveGState()
       ctx.setStrokeColor(NSColor.labelColor.withAlphaComponent(0.63).cgColor)
       ctx.setLineDash(phase: 0, lengths: [4, 4])
@@ -151,7 +152,7 @@ final class Plot: NSView {
       for i in 0...900 {
         let f = 20 * pow(2, octaves * Double(i) / 900)
         let point = CGPoint(
-          x: x(f), y: rect.midY - reference.response(f) * rect.height / (2 * model.span))
+          x: x(f), y: rect.midY - reference.response(f) * rect.height / (2 * eq.span))
         if i == 0 { ctx.move(to: point) } else { ctx.addLine(to: point) }
       }
       ctx.strokePath()
@@ -194,11 +195,11 @@ final class Plot: NSView {
       ink, start: CGPoint(x: rect.minX, y: 0), end: CGPoint(x: rect.maxX, y: 0), options: [])
     ctx.restoreGState()
     for selected in [false, true] {
-      for (i, b) in model.settings.bands.enumerated() where (i == model.selected) == selected {
+      for (i, b) in eq.settings.bands.enumerated() where (i == eq.selected) == selected {
         let pt = position(b)
         let r: CGFloat = selected ? 6 : 4.6
         let circle = NSRect(x: pt.x - r, y: pt.y - r, width: 2 * r, height: 2 * r)
-        let color = b.enabled && model.eqEnabled ? blue : NSColor.systemGray
+        let color = b.enabled && eq.eqEnabled ? blue : NSColor.systemGray
         if selected {
           ctx.setFillColor(color.withAlphaComponent(0.24).cgColor)
           ctx.fillEllipse(in: circle.insetBy(dx: -5, dy: -5))
@@ -211,8 +212,8 @@ final class Plot: NSView {
         ctx.strokeEllipse(in: circle)
       }
     }
-    if let i = drag?.index ?? hover, model.settings.bands.indices.contains(i) {
-      let b = model.settings.bands[i]
+    if let i = drag?.index ?? hover, eq.settings.bands.indices.contains(i) {
+      let b = eq.settings.bands[i]
       let pt = position(b)
       let gain = b.isPass ? "" : String(format: "  %+.1f dB", b.db)
       text(
@@ -239,16 +240,16 @@ final class Plot: NSView {
     window?.makeFirstResponder(self)
     let p = point(event)
     if let i = hit(p) {
-      model.selected = i
+      eq.selected = i
     } else {
-      guard event.clickCount == 2, rect.contains(p), model.settings.bands.count < model.capacity
+      guard event.clickCount == 2, rect.contains(p), eq.settings.bands.count < eq.capacity
       else {
-        model.selected = nil
+        eq.selected = nil
         return
       }
-      model.add(hz: frequency(p.x), level: level(p.y))
+      eq.add(hz: frequency(p.x), level: level(p.y))
     }
-    if let index = model.selected, let b = model.selectedBand {
+    if let index = eq.selected, let b = eq.selectedBand {
       drag = (index, p, b)
       needsDisplay = true
     }
@@ -259,7 +260,7 @@ final class Plot: NSView {
     let b = drag.band
     let hz = frequency(x(b.hz) + p.x - drag.start.x)
     let db = b.db + (level(p.y) - level(drag.start.y)) * (b.kind == .peak ? 1 : 2)
-    model.edit(drag.index) {
+    eq.edit(drag.index) {
       $0.hz = hz
       if !b.isPass { $0.db = Band.gainRange.clamp((db * 10).rounded() / 10) }
     }
@@ -271,22 +272,22 @@ final class Plot: NSView {
   }
   override func scrollWheel(with event: NSEvent) {
     guard let i = hit(point(event)) else { return }
-    model.selected = i
+    eq.selected = i
     let change = event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 0.008 : 0.065)
-    model.edit(i) { $0.q = Band.qRange.clamp(($0.q * exp(change) * 100).rounded() / 100) }
+    eq.edit(i) { $0.q = Band.qRange.clamp(($0.q * exp(change) * 100).rounded() / 100) }
   }
   override func keyDown(with event: NSEvent) {
-    guard let i = model.selected else { return super.keyDown(with: event) }
+    guard let i = eq.selected else { return super.keyDown(with: event) }
     let step = event.modifierFlags.contains(.shift) ? 10.0 : 1
     switch Int(event.keyCode) {
-    case kVK_Escape: model.selected = nil
-    case kVK_Delete, kVK_ForwardDelete: model.remove()
+    case kVK_Escape: eq.selected = nil
+    case kVK_Delete, kVK_ForwardDelete: eq.removeSelected()
     case kVK_LeftArrow, kVK_RightArrow:
       let delta = Int(event.keyCode) == kVK_LeftArrow ? -step : step
-      model.edit(i) { $0.hz = min(model.maxHz, max(20, $0.hz + delta)) }
+      eq.edit(i) { $0.hz = min(eq.maxHz, max(20, $0.hz + delta)) }
     case kVK_DownArrow, kVK_UpArrow:
       let delta = (Int(event.keyCode) == kVK_DownArrow ? -step : step) / 10
-      model.edit(i) { if !$0.isPass { $0.db = Band.gainRange.clamp($0.db + delta) } }
+      eq.edit(i) { if !$0.isPass { $0.db = Band.gainRange.clamp($0.db + delta) } }
     default: super.keyDown(with: event)
     }
   }

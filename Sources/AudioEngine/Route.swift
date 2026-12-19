@@ -57,11 +57,12 @@ private func ownProcess() throws -> AudioObjectID {
   guard id != 0 else { throw Failure("Cannot exclude renderer") }
   return id
 }
+/// A live private tap and aggregate device that runs the DSP engine on the
+/// output. Callers hold a `SessionLock` for as long as processing runs.
 public final class Route {
   public let output: Output
   private var device: UInt32 = 0, callback: AudioDeviceIOProcID?
   private var taps: [UInt32] = []
-  private var session: Int32 = -1
   public let groups: [[UInt32]]
   private let engine: OpaquePointer
   public var frames: UInt64 { readStats(engine).frames }
@@ -109,12 +110,6 @@ public final class Route {
     }
     self.engine = engine
     do {
-      let lock = FileManager.default.temporaryDirectory.appendingPathComponent(
-        "local.macos-eq.lock")
-      session = open(lock.path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
-      guard session >= 0, flock(session, LOCK_EX | LOCK_NB) == 0 else {
-        throw Failure("Volume Control is already running")
-      }
       try plan.apply(engine)
       guard setBusCount(engine, Int32(groups.count + 1)) else {
         throw Failure("Invalid mixer configuration")
@@ -227,10 +222,6 @@ public final class Route {
     }
     for tap in taps.reversed() { AudioHardwareDestroyProcessTap(tap) }
     taps.removeAll()
-    if session >= 0 {
-      close(session)
-      session = -1
-    }
   }
   deinit {
     stop()

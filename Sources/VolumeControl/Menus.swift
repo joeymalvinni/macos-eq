@@ -48,29 +48,30 @@ extension Band.Kind {
 }
 
 @MainActor extension Player {
+  /// The status item's right-click menu.
   func quickMenu(openMixer: @escaping () -> Void) -> NSMenu {
     let menu = NSMenu()
+    let eq = self.eq
     menu.command(active ? "Stop Processing" : "Start Processing") { self.toggle() }
     menu.command("App Mixer…", action: openMixer)
-    if boost > 100 {
-      menu.command("Reset Boost to 100%") { self.setBoost(100) }
+    if eq.boost > 100 {
+      menu.command("Reset Boost to 100%") { eq.setBoost(100) }
     }
     menu.addItem(.separator())
-    let hasEQ = settings.bands.contains(where: \.enabled)
-    menu.command("Equalizer", enabled: hasEQ, checked: hasEQ && eqEnabled) {
-      self.compare(eq: !self.eqEnabled)
+    let hasEQ = eq.settings.bands.contains(where: \.enabled)
+    menu.command("Equalizer", enabled: hasEQ, checked: hasEQ && eq.eqEnabled) {
+      eq.compare(eq: !eq.eqEnabled)
     }
-    menu.command(
-      "IEM Correction", enabled: settings.profile != nil,
-      checked: settings.profile != nil && iemEnabled
-    ) {
-      self.compare(iem: !self.iemEnabled)
+    let hasProfile = eq.settings.profile != nil
+    menu.command("IEM Correction", enabled: hasProfile, checked: hasProfile && eq.iemEnabled) {
+      eq.compare(iem: !eq.iemEnabled)
     }
     menu.group("Headphones") { list in
-      for choice in Self.headphones {
+      for choice in EQDocument.headphones {
         list.command(
-          choice.title, enabled: fits(choice.profile), checked: settings.profile == choice.profile
-        ) { self.setProfile(choice.profile) }
+          choice.title, enabled: eq.fits(choice.profile),
+          checked: eq.settings.profile == choice.profile
+        ) { eq.setProfile(choice.profile) }
       }
     }
     menu.addItem(.separator())
@@ -87,54 +88,55 @@ extension Band.Kind {
     return menu
   }
 
+  /// Context menu for the band at `index` on the graph.
   func bandMenu(at index: Int) -> NSMenu {
     let menu = NSMenu()
-    let band = settings.bands[index]
-    // Opening a menu alone shouldn't resize the panel or change the current selection.
+    let eq = self.eq
+    let band = eq.settings.bands[index]
+    // Opening a menu alone shouldn't resize the panel or change the current
+    // selection. Each action first checks the band is still the same one.
     func withBand(_ action: @escaping () -> Void) -> () -> Void {
-      { [self] in
-        guard settings.bands.indices.contains(index), settings.bands[index] == band else { return }
-        selected = index
+      {
+        guard eq.settings.bands.indices.contains(index), eq.settings.bands[index] == band else {
+          return
+        }
+        eq.selected = index
         action()
       }
     }
     menu.command("Edit \(Int(band.hz)) Hz", action: withBand {})
     menu.command(
       band.enabled ? "Disable Band" : "Enable Band",
-      action: withBand {
-        self.edit(index) { $0.enabled.toggle() }
-      })
+      action: withBand { eq.edit(index) { $0.enabled.toggle() } })
     menu.group("Filter Type") { list in
       for kind in Band.Kind.allCases {
         list.command(
           kind.title, checked: band.kind == kind,
-          action: withBand {
-            self.edit(index) { $0.kind = kind }
-          })
+          action: withBand { eq.edit(index) { $0.kind = kind } })
       }
     }
     if !band.isPass {
       menu.command(
         "Reset Gain to 0 dB", enabled: band.db != 0,
-        action: withBand {
-          self.edit(index) { $0.db = 0 }
-        })
+        action: withBand { eq.edit(index) { $0.db = 0 } })
     }
     menu.addItem(.separator())
-    menu.command("Delete Band", action: withBand { self.remove() })
+    menu.command("Delete Band", action: withBand { eq.removeSelected() })
     return menu
   }
 
+  /// Context menu for empty graph space at `hz` and `level` dB.
   func graphMenu(hz: Double, level: Double) -> NSMenu {
     let menu = NSMenu()
-    menu.command("Add Band at \(Int(hz)) Hz", enabled: settings.bands.count < capacity) {
-      self.add(hz: hz, level: level)
+    let eq = self.eq
+    menu.command("Add Band at \(Int(hz)) Hz", enabled: eq.settings.bands.count < eq.capacity) {
+      eq.add(hz: hz, level: level)
     }
     menu.addItem(.separator())
     menu.command("Spectrum", checked: showSpectrum) { self.showSpectrum.toggle() }
     menu.group("Scale") { list in
-      for range in Self.scales {
-        list.command("±\(Int(range)) dB", checked: span == range) { self.span = range }
+      for range in EQDocument.scales {
+        list.command("±\(Int(range)) dB", checked: eq.span == range) { eq.span = range }
       }
     }
     return menu

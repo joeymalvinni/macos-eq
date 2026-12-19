@@ -39,6 +39,8 @@ func run() throws {
     return Settings()
   }
   var settings = try load()
+  let lock = try SessionLock()
+  defer { withExtendedLifetime(lock) {} }
   let route = try Route(output: output, settings: settings)
   defer { route.stop() }
   print("Running")

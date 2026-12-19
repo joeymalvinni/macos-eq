@@ -4,7 +4,7 @@ import SwiftUI
 /// The menu bar panel.
 struct Panel: View {
   static let width: CGFloat = 480
-  @ObservedObject var model: Player
+  @ObservedObject var model: AppModel
   @Environment(\.colorScheme) private var scheme
 
   var body: some View {
@@ -12,7 +12,7 @@ struct Panel: View {
       HeaderBar(model: model)
       VolumeRow(model: model)
       Rectangle().fill(.primary.opacity(0.20)).frame(height: 0.7)
-      if model.mixer {
+      if model.showsMixer {
         MixerSection(model: model)
       } else {
         EqualizerSection(model: model)

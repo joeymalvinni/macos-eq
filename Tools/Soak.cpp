@@ -1,43 +1,66 @@
+// One hour of 44.1 kHz noise through alternating five- and six-band chains
+// with a 0.88 limiter ceiling. Fails on non-finite output, clipping, or a held
+// 4x peak above the ceiling plus tolerance.
 #include "DSP.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+
+namespace {
+
+constexpr int kBlockFrames = 256;
+constexpr int kSampleRate = 44100;
+constexpr int kSeconds = 3600;
+constexpr int kBlocksPerChange = 172; // about one second
+constexpr double kCeiling = 0.88;
+constexpr float kPeakTolerance = 0.882f;
+
+DSPBiquad alternatingBell(int index) {
+  const double w = 2 * M_PI * (100 << index) / kSampleRate;
+  const double alpha = std::sin(w) / 2;
+  const double a = std::pow(10., (index % 2 ? 3 : -3) / 40.);
+  const double scale = 1 / (1 + alpha / a);
+  return {(1 + alpha * a) * scale, -2 * std::cos(w) * scale,
+          (1 - alpha * a) * scale, -2 * std::cos(w) * scale,
+          (1 - alpha / a) * scale};
+}
+
+} // namespace
+
 int main() {
-  constexpr int n = 256, rate = 44100;
-  float in[2 * n], out[2 * n];
-  auto e = engineCreate(rate);
-  DSPBiquad filters[6];
-  for (int i = 0; i < 6; i++) {
-    double w = 2 * M_PI * (100 << i) / rate, alpha = sin(w) / 2,
-           a = pow(10., (i % 2 ? 3 : -3) / 40.), inv = 1 / (1 + alpha / a);
-    filters[i] = {(1 + alpha * a) * inv, -2 * cos(w) * inv,
-                  (1 - alpha * a) * inv, -2 * cos(w) * inv,
-                  (1 - alpha / a) * inv};
-  }
+  DSPEngine *engine = DSPEngineCreate(kSampleRate, 1);
+  DSPBiquad bells[6];
+  for (int i = 0; i < 6; i++)
+    bells[i] = alternatingBell(i);
+
+  float input[2 * kBlockFrames], output[2 * kBlockFrames];
   unsigned seed = 42;
-  double peak = 0;
-  auto start = std::chrono::steady_clock::now();
-  for (int j = 0; j < rate * 3600; j += n) {
-    if (j % (n * 172) == 0 &&
-        !configureEngine(e, filters, 5 + ((j / (n * 172)) % 2), 2, 2, .88))
-      return 1;
-    for (auto &a : in) {
-      seed = 1664525 * seed + 1013904223;
-      a = float(int(seed)) / 2147483648.f;
+  double samplePeak = 0;
+  const auto start = std::chrono::steady_clock::now();
+  for (int frame = 0; frame < kSampleRate * kSeconds; frame += kBlockFrames) {
+    const int block = frame / kBlockFrames;
+    if (block % kBlocksPerChange == 0) {
+      const int count = 5 + (block / kBlocksPerChange) % 2;
+      if (DSPEngineLoad(engine, bells, count, 2, 2, kCeiling) != DSPLoadAccepted)
+        return 1;
     }
-    renderStereo(e, in, out, n);
-    for (auto v : out) {
-      if (!std::isfinite(v) || fabs(v) > 1)
+    for (float &sample : input) {
+      seed = 1664525 * seed + 1013904223;
+      sample = float(int(seed)) / 2147483648.f;
+    }
+    DSPEngineRenderInterleaved(engine, input, output, kBlockFrames);
+    for (float sample : output) {
+      if (!std::isfinite(sample) || std::fabs(sample) > 1)
         return 2;
-      peak = std::max(peak, fabs(double(v)));
+      samplePeak = std::max(samplePeak, std::fabs(double(sample)));
     }
   }
-  auto info = readStats(e);
+  const DSPStats stats = DSPEngineStats(engine);
+  const double seconds =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
   printf("frames %llu, sample max %.6f, 4x peak %.6f, wall seconds %.3f\n",
-         info.frames, peak, info.peak,
-         std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
-             .count());
-  engineDelete(e);
-  return info.peak > 0.882f ? 3 : 0;
+         stats.frames, samplePeak, stats.heldPeak, seconds);
+  DSPEngineDestroy(engine);
+  return stats.heldPeak > kPeakTolerance ? 3 : 0;
 }

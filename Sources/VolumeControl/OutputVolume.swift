@@ -3,41 +3,52 @@ import Combine
 
 /// System volume and mute of the current output device.
 @MainActor final class OutputVolume: ObservableObject {
-  @Published var level: Float = 0
-  @Published var muted = false
-  /// False for virtual devices and outputs without a software volume.
-  @Published var canAdjust = false
-  var output: Output?
-  var onWarning: ((String) -> Void)?
-
-  /// Reads the device state, publishing only actual changes.
-  func refresh() {
-    guard let output, output.isPhysical, let current = try? output.volume() else {
-      if canAdjust { canAdjust = false }
-      return
-    }
-    if !canAdjust { canAdjust = true }
-    if abs(level - current) > 0.0001 { level = current }
-    let silent = (try? output.muted()) ?? false
-    if muted != silent { muted = silent }
+  struct State: Equatable {
+    var level: Float
+    var isMuted: Bool
   }
 
-  /// Sets the device volume. Raising it above zero also unmutes.
-  func set(_ value: Float) {
+  /// Nil for virtual devices and outputs without a software volume.
+  @Published private(set) var state: State?
+  var output: Output? {
+    didSet { refresh() }
+  }
+  var onWarning: ((String) -> Void)?
+  private let audio: AudioSystem
+
+  init(audio: AudioSystem) {
+    self.audio = audio
+  }
+
+  var canAdjust: Bool { state != nil }
+  var level: Float { state?.level ?? 0 }
+  var isMuted: Bool { state?.isMuted ?? false }
+
+  func refresh() {
+    let current = output.flatMap(audio.volume(of:))
+    if current != state { state = current }
+  }
+
+  /// Raising the level above zero also unmutes.
+  func setLevel(_ level: Float) {
+    guard let output, var state else { return }
     do {
-      try output?.setVolume(value)
-      level = value
-      if muted && value > 0 {
-        try output?.setMuted(false)
-        muted = false
+      try audio.setVolume(level, of: output)
+      state.level = level
+      if state.isMuted && level > 0 {
+        try audio.setMuted(false, of: output)
+        state.isMuted = false
       }
-    } catch { onWarning?(String(describing: error)) }
+      self.state = state
+    } catch { onWarning?(error.localizedDescription) }
   }
 
   func toggleMute() {
+    guard let output, var state else { return }
     do {
-      try output?.setMuted(!muted)
-      muted.toggle()
-    } catch { onWarning?(String(describing: error)) }
+      try audio.setMuted(!state.isMuted, of: output)
+      state.isMuted.toggle()
+      self.state = state
+    } catch { onWarning?(error.localizedDescription) }
   }
 }

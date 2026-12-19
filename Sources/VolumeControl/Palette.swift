@@ -1,10 +1,6 @@
 import AppKit
 import SwiftUI
 
-extension ClosedRange {
-  func clamp(_ value: Bound) -> Bound { Swift.min(Swift.max(value, lowerBound), upperBound) }
-}
-
 enum Palette {
   static let action = Color(red: 0, green: 0.48, blue: 1)
   static func accent(_ scheme: ColorScheme) -> Color {

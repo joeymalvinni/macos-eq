@@ -2,7 +2,7 @@ import SwiftUI
 
 /// Per-app volume sliders. Disabled while processing is off.
 struct MixerSection: View {
-  @ObservedObject var model: Player
+  @ObservedObject var model: AppModel
   private static let rowHeight: CGFloat = 44
   private static let maxHeight: CGFloat = 260
 
@@ -19,7 +19,7 @@ struct MixerSection: View {
           }
         }
         .frame(height: min(Self.maxHeight, CGFloat(model.apps.sources.count) * Self.rowHeight))
-        .disabled(!model.active)
+        .disabled(!model.isProcessing)
       }
     }
   }
@@ -31,8 +31,8 @@ struct AppRow: View {
 
   var body: some View {
     let id = source.id
-    let muted = apps.muted.contains(id)
-    let silent = apps.level(id) == 0
+    let muted = apps.isMuted(id)
+    let silent = apps.level(of: id) == 0
     HStack(spacing: 10) {
       if let url = source.url {
         Image(nsImage: NSWorkspace.shared.icon(forFile: url.path)).resizable()
@@ -40,10 +40,11 @@ struct AppRow: View {
       }
       Text(source.name).lineLimit(1).frame(width: 98, alignment: .leading).help(source.name)
       Slider(
-        value: Binding(get: { apps.sliderLevel(id) }, set: { apps.setLevel(id, $0) }), in: 0...1
+        value: Binding(get: { apps.sliderLevel(of: id) }, set: { apps.setLevel($0, of: id) }),
+        in: 0...1
       )
       .controlSize(.small).opacity(muted ? 0.4 : 1).accessibilityLabel(source.name)
-      Text("\(Int((apps.sliderLevel(id) * 100).rounded()))%").monospacedDigit()
+      Text("\(Int((apps.sliderLevel(of: id) * 100).rounded()))%").monospacedDigit()
         .frame(width: 38, alignment: .trailing)
       IconButton(
         systemName: silent ? "speaker.slash.fill" : "speaker.wave.2.fill",
@@ -53,7 +54,7 @@ struct AppRow: View {
     .frame(height: 34).contentShape(Rectangle())
     .contextMenu {
       Button(silent ? "Unmute" : "Mute") { apps.toggleMute(id) }
-      Button("Reset to 100%") { apps.setLevel(id, 1) }
+      Button("Reset to 100%") { apps.setLevel(1, of: id) }
     }
   }
 }

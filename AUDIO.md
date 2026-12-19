@@ -34,7 +34,7 @@ This is a source-to-tap measurement. The residual includes any fractional delay 
 Run from the project root after building. Select the wired jack with eqMac stopped. The diagnostic does not change devices, system volume or eqMac state. It exits with a failure if the uncorrected path doesn't null. macOS may ask for capture permission.
 
 ```sh
-swiftc -O Tools/CheckRoute.swift -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker Info.plist -o .build/check-route
+swiftc -O Tools/CheckRoute.swift -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker Sources/eq/Info.plist -o .build/check-route
 .build/check-route
 ```
 
@@ -55,8 +55,6 @@ The presets assume passive 3.5 mm earphones. A USB-C DSP cable can apply its own
 I read the plotted left/right averages on a log-frequency axis, normalized each trace and the target at 500 Hz and took the median target-minus-measurement difference at each frequency. The filters approximate that difference before preamp. At 44.1 kHz the RMS fit residual across 93 points spaced 1/12 octave from 20 Hz to about 4.06 kHz was 0.16 dB for CHU II and 0.20 dB for CHU III. Those figures describe agreement with the plotted curves, not the accuracy achievable in a particular ear. Several traces come from the same reviewer and represent different ear tips. Above 4 kHz the corrections intentionally undershoot the plotted boosts and avoid narrow resonance cancellation.
 
 ## DSP checks
-
-The stereo matcher uses [ITU-R BS.1770-5](https://www.itu.int/rec/R-REC-BS.1770/en) K-weighting, 400 ms blocks with 100 ms hops, a −70 LUFS absolute gate and a relative gate 10 LU below the first pass. The filter constants follow the rate-dependent formulation in [FFmpeg's EBU R128 implementation](https://www.ffmpeg.org/doxygen/7.1/ebur128_8c_source.html). Regression values came from a separate FFmpeg run with a two-second 60 Hz left sine at 0.2 amplitude and 4 kHz right sine at 0.1. Results were −17.1, −17.1 and −17.2 LUFS at 44.1, 48 and 96 kHz respectively. This is a cross-check, not formal meter certification.
 
 Run the accelerated offline stress check with the following commands.
 

@@ -3,174 +3,179 @@ import CoreAudio
 import DSP
 import Foundation
 
-public struct Failure: Error, CustomStringConvertible {
-  public let description: String
-  public init(_ message: String) { description = message }
-}
-private let system = AudioObjectID(kAudioObjectSystemObject)
-private func check(_ status: OSStatus, _ operation: String) throws {
-  if status != noErr { throw Failure("\(operation) failed (Core Audio \(status))") }
-}
-private func get<T>(
-  _ id: AudioObjectID, _ key: AudioObjectPropertySelector, _ initial: T,
-  _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal
-) throws -> T {
-  var address = AudioObjectPropertyAddress(mSelector: key, mScope: scope, mElement: 0)
-  var value = initial
-  var size = UInt32(MemoryLayout<T>.size)
-  try withUnsafeMutablePointer(to: &value) {
-    try check(AudioObjectGetPropertyData(id, &address, 0, nil, &size, $0), "Read \(key) on \(id)")
-  }
-  return value
-}
-private func string(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector) throws -> String {
-  guard let value = try get(id, selector, nil as Unmanaged<CFString>?) else {
-    throw Failure("Missing device identifier")
-  }
-  return value.takeRetainedValue() as String
-}
-public struct Output: Equatable {
-  public static let builtInHeadphonesUID = "BuiltInHeadphoneOutputDevice"
-  /// eqMac's virtual capture device.
-  public static let eqMacCaptureUID = "EQMOutputCapture"
-
-  public let id: AudioObjectID, uid: String, name: String, rate: Double, transport: UInt32
-  public var isBuiltInHeadphones: Bool { uid == Self.builtInHeadphonesUID }
-  public static func current() throws -> Output {
-    let id = try get(system, kAudioHardwarePropertyDefaultOutputDevice, UInt32(0))
-    return try Output(
-      id: id, uid: string(id, kAudioDevicePropertyDeviceUID),
-      name: string(id, kAudioObjectPropertyName),
-      rate: get(id, kAudioDevicePropertyNominalSampleRate, 0.0),
-      transport: get(id, kAudioDevicePropertyTransportType, UInt32(0)))
-  }
-}
-private func ownProcess() throws -> AudioObjectID {
-  var address = AudioObjectPropertyAddress(
-    mSelector: kAudioHardwarePropertyTranslatePIDToProcessObject,
-    mScope: kAudioObjectPropertyScopeGlobal, mElement: 0)
-  var pid = getpid()
-  var id: UInt32 = 0
-  var size: UInt32 = 4
-  try check(
-    AudioObjectGetPropertyData(system, &address, 4, &pid, &size, &id), "Find renderer process")
-  guard id != 0 else { throw Failure("Cannot exclude renderer") }
-  return id
-}
-/// A live private tap and aggregate device that runs the DSP engine on the
-/// output. Callers hold a `SessionLock` for as long as processing runs.
+/// Live processing of the default output: private process taps feed a private
+/// aggregate device whose render callback runs the DSP engine. The caller
+/// holds a `SessionLock` for as long as any route exists.
 public final class Route {
+  public struct MixGroup: Equatable, Sendable {
+    public let clients: [AudioObjectID]
+    public let level: Float
+
+    public init(clients: [AudioObjectID], level: Float) {
+      self.clients = clients
+      self.level = level
+    }
+  }
+
+  public enum TapLayout: Equatable, Sendable {
+    /// Taps every app except this one. Each group gets its own tap and level,
+    /// and the rest of the system plays at full level.
+    case system(separating: [MixGroup])
+    /// Taps one client and nothing else, for measurements.
+    case isolated(AudioObjectID)
+
+    var groups: [MixGroup] {
+      if case .system(let groups) = self { groups } else { [] }
+    }
+  }
+
+  public static let maximumSeparateGroups = Int(DSPMaxBuses) - 1
+
   public let output: Output
-  private var device: UInt32 = 0, callback: AudioDeviceIOProcID?
-  private var taps: [UInt32] = []
-  public let groups: [[UInt32]]
-  private let engine: OpaquePointer
-  public var frames: UInt64 { readStats(engine).frames }
-  public var errors: UInt64 { readStats(engine).errors }
-  public var discontinuities: UInt64 { readStats(engine).discontinuities }
-  /// Session maximum of post-DSP 4× reconstructed peaks, in linear units.
-  public var peak: Float { readStats(engine).peak }
-  public var reductionDB: Float { -20 * log10(max(0.000001, 1 - readStats(engine).reduction)) }
-  /// Maximum absolute output sample since the previous read. Single consumer.
-  public func takePeak() -> Float { takeOutputPeak(engine) }
+  public let layout: TapLayout
+  private let renderer: Renderer
+  private var pendingPlan: Plan?
+  private var spectrum: SpectrumAnalyzer?
+  private var taps: [AudioObjectID] = []
+  private var device = AudioObjectID(0)
+  private var procID: AudioDeviceIOProcID?
 
-  private var spectrum: Spectrum?
-  public func showSpectrum(_ enabled: Bool) {
-    guard enabled != (spectrum != nil) else { return }
-    spectrum = enabled ? Spectrum(rate: output.rate) : nil
-    enableSpectrum(engine, spectrum != nil)
-  }
-  public func spectrumLevels() -> [Float] { spectrum?.read(engine) ?? [] }
-
-  public convenience init(
-    output: Output, settings: Settings, groups: [[UInt32]] = [], levels: [Float] = []
-  )
-    throws
-  {
-    try self.init(
-      output: output, plan: settings.plan(rate: output.rate), groups: groups, levels: levels)
-  }
-  public init(
-    output: Output, plan: Plan, groups: [[UInt32]] = [], levels: [Float] = [],
-    isolatedClient: UInt32? = nil
-  ) throws {
-    guard plan.rate == output.rate else { throw Failure("Sample rate changed") }
-    let ids = groups.flatMap { $0 }
-    guard groups.count < Int(DSPMaxMixBuses), groups.count == levels.count,
-      !groups.contains(where: { $0.isEmpty }), Set(ids).count == ids.count, !ids.contains(0),
-      levels.allSatisfy({ (0...1).contains($0) })
-    else { throw Failure("Invalid mixer configuration") }
-    self.groups = groups
-    self.output = output
+  public init(output: Output, plan: Plan, layout: TapLayout = .system(separating: [])) throws {
     guard output.isPhysical else {
-      throw Failure("Quit eqMac and select a physical stereo output first.")
+      throw AudioError("Quit eqMac and select a physical stereo output first.")
     }
-    guard let engine = engineCreate(output.rate) else {
-      throw Failure("Unsupported sample rate \(output.rate) Hz")
+    guard plan.sampleRate == output.sampleRate else { throw AudioError("Sample rate changed") }
+    try Self.validate(layout)
+    self.output = output
+    self.layout = layout
+    renderer = try Renderer(sampleRate: output.sampleRate, busCount: layout.groups.count + 1)
+    renderer.load(plan)
+    for (index, group) in layout.groups.enumerated() {
+      renderer.setGain(group.level, ofBus: index + 1)
     }
-    self.engine = engine
     do {
-      try plan.apply(engine)
-      guard setBusCount(engine, Int32(groups.count + 1)) else {
-        throw Failure("Invalid mixer configuration")
-      }
-      for (index, gain) in levels.enumerated() { try setLevel(index, gain) }
-      try start(isolatedClient: isolatedClient)
+      try start()
     } catch {
       stop()
       throw error
     }
   }
-  public func submit(_ plan: Plan) -> Bool {
-    guard plan.rate == output.rate else { return false }
-    do {
-      try plan.apply(engine)
-      return true
-    } catch { return false }
-  }
-  public func update(_ settings: Settings) throws {
-    try settings.plan(rate: output.rate).apply(engine)
-  }
-  public func setLevel(_ index: Int, _ gain: Float) throws {
-    guard groups.indices.contains(index), setBusGain(engine, Int32(index + 1), gain) else {
-      throw Failure("Invalid app level")
-    }
-  }
-  public func inputPeak(_ index: Int) -> Float { busPeak(engine, Int32(index + 1)) }
-  private func start(isolatedClient: UInt32?) throws {
-    let own = try ownProcess()
-    let excluded = groups.flatMap { $0 }
-    guard !excluded.contains(own) else { throw Failure("Cannot capture the renderer") }
-    let rest: CATapDescription
-    if let isolatedClient {
-      guard isolatedClient != own, isolatedClient != 0, groups.isEmpty else {
-        throw Failure("Invalid isolated audio source")
+
+  deinit { stop() }
+
+  static func validate(_ layout: TapLayout) throws {
+    switch layout {
+    case .system(let groups):
+      let clients = groups.flatMap(\.clients)
+      guard groups.count <= maximumSeparateGroups else {
+        throw AudioError("At most \(maximumSeparateGroups) apps can be mixed separately")
       }
-      rest = CATapDescription(processes: [isolatedClient], deviceUID: output.uid, stream: 0)
-    } else {
-      rest = CATapDescription(
-        excludingProcesses: [own] + excluded, deviceUID: output.uid, stream: 0)
+      guard groups.allSatisfy({ !$0.clients.isEmpty && (0...1).contains($0.level) }),
+        Set(clients).count == clients.count, !clients.contains(0)
+      else { throw AudioError("Invalid mixer configuration") }
+    case .isolated(let client):
+      guard client != 0 else { throw AudioError("Invalid isolated audio source") }
     }
-    let descriptions =
-      [rest] + groups.map { CATapDescription(processes: $0, deviceUID: output.uid, stream: 0) }
-    var subTaps = [[String: Any]]()
-    for desc in descriptions {
-      desc.name = "Volume Control \(taps.count)"
-      desc.isPrivate = true
-      desc.muteBehavior = .mutedWhenTapped
-      var tap: UInt32 = 0
-      try check(AudioHardwareCreateProcessTap(desc, &tap), "Create process tap")
-      taps.append(tap)
-      let format = try get(tap, kAudioTapPropertyFormat, AudioStreamBasicDescription())
-      guard format.mSampleRate == output.rate, format.mChannelsPerFrame == 2 else {
-        throw Failure("Tap and stereo output formats disagree")
+  }
+
+  // MARK: Control
+
+  /// Sends a plan to the renderer. While the previous plan is still fading in,
+  /// the newest plan waits until `applyPendingPlan()` succeeds.
+  public func play(_ plan: Plan) throws {
+    guard plan.sampleRate == output.sampleRate else { throw AudioError("Sample rate changed") }
+    pendingPlan = plan
+    applyPendingPlan()
+  }
+
+  public var hasPendingPlan: Bool { pendingPlan != nil }
+
+  public func applyPendingPlan() {
+    if let plan = pendingPlan, renderer.load(plan) { pendingPlan = nil }
+  }
+
+  /// Sets the level of the separately mixed group at `index`.
+  public func setLevel(_ level: Float, ofGroup index: Int) throws {
+    guard layout.groups.indices.contains(index), (0...1).contains(level) else {
+      throw AudioError("Invalid app level")
+    }
+    renderer.setGain(level, ofBus: index + 1)
+  }
+
+  public func inputPeak(ofGroup index: Int) -> Float { renderer.inputPeak(ofBus: index + 1) }
+
+  public var stats: RenderStats { renderer.stats }
+
+  /// Highest output sample since the previous call.
+  public func takeIntervalPeak() -> Float { renderer.takeIntervalPeak() }
+
+  public var isSpectrumEnabled: Bool {
+    get { spectrum != nil }
+    set {
+      guard newValue != isSpectrumEnabled else { return }
+      spectrum = newValue ? SpectrumAnalyzer(sampleRate: output.sampleRate) : nil
+      renderer.setSpectrumCapture(spectrum != nil)
+    }
+  }
+
+  /// Display levels from 0 to 1, or empty when nothing new has played.
+  public func spectrumLevels() -> [Float] { spectrum?.levels(from: renderer) ?? [] }
+
+  // MARK: Device lifecycle
+
+  private func start() throws {
+    let ownProcess = try AudioClient.processObject(for: getpid())
+    for description in try tapDescriptions(excluding: ownProcess) {
+      try addTap(description)
+    }
+    device = try createAggregate()
+    try verifyStreams()
+    procID = try renderer.install(on: device)
+    guard try Output.current() == output else { throw AudioError("Output changed") }
+    try HAL.check(AudioDeviceStart(device, procID), "Starting playback")
+  }
+
+  /// The first tap feeds bus 0. Each separated group follows in bus order.
+  private func tapDescriptions(excluding ownProcess: AudioObjectID) throws -> [CATapDescription] {
+    switch layout {
+    case .isolated(let client):
+      guard client != ownProcess else { throw AudioError("Cannot capture the renderer itself") }
+      return [CATapDescription(processes: [client], deviceUID: output.uid, stream: 0)]
+    case .system(let groups):
+      let separated = groups.flatMap(\.clients)
+      guard !separated.contains(ownProcess) else {
+        throw AudioError("Cannot capture the renderer itself")
       }
-      subTaps.append([
-        kAudioSubTapUIDKey: try string(tap, kAudioTapPropertyUID),
-        kAudioSubTapDriftCompensationKey: output.transport != kAudioDeviceTransportTypeBuiltIn,
-      ])
+      let rest = CATapDescription(
+        excludingProcesses: [ownProcess] + separated, deviceUID: output.uid, stream: 0)
+      return [rest]
+        + groups.map { CATapDescription(processes: $0.clients, deviceUID: output.uid, stream: 0) }
     }
-    let config: [String: Any] = [
+  }
+
+  /// Records the tap before checking it, so `stop()` destroys it if the check fails.
+  private func addTap(_ description: CATapDescription) throws {
+    description.name = "Volume Control \(taps.count)"
+    description.isPrivate = true
+    description.muteBehavior = .mutedWhenTapped
+    var tap = AudioObjectID(0)
+    try HAL.check(AudioHardwareCreateProcessTap(description, &tap), "Creating a process tap")
+    taps.append(tap)
+    let format = try HAL.read(kAudioTapPropertyFormat, of: tap, as: AudioStreamBasicDescription())
+    guard format.mSampleRate == output.sampleRate, format.mChannelsPerFrame == 2 else {
+      throw AudioError("Tap and stereo output formats disagree")
+    }
+  }
+
+  private func createAggregate() throws -> AudioObjectID {
+    let driftCompensated = output.transport != kAudioDeviceTransportTypeBuiltIn
+    let subTaps = try taps.map { tap -> [String: Any] in
+      [
+        kAudioSubTapUIDKey: try HAL.readString(kAudioTapPropertyUID, of: tap),
+        kAudioSubTapDriftCompensationKey: driftCompensated,
+      ]
+    }
+    let configuration: [String: Any] = [
       kAudioAggregateDeviceNameKey: "Volume Control Private",
       kAudioAggregateDeviceUIDKey: UUID().uuidString,
       kAudioAggregateDeviceIsPrivateKey: true,
@@ -178,43 +183,45 @@ public final class Route {
       kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: output.uid]],
       kAudioAggregateDeviceTapListKey: subTaps,
     ]
-    try check(
-      AudioHardwareCreateAggregateDevice(config as CFDictionary, &device),
-      "Create private aggregate")
-    for scope in [kAudioDevicePropertyScopeInput, kAudioDevicePropertyScopeOutput] {
-      // kAudioDevicePropertyStreamFormat describes only the first stream.
-      // Validate every stream before interpreting the aggregate's buffers.
-      var address = AudioObjectPropertyAddress(
-        mSelector: kAudioDevicePropertyStreams, mScope: scope, mElement: 0)
-      var size: UInt32 = 0
-      try check(
-        AudioObjectGetPropertyDataSize(device, &address, 0, nil, &size), "Read stream count")
-      guard size > 0 else { throw Failure("Audio device has no streams") }
-      var streams = [UInt32](repeating: 0, count: Int(size) / 4)
-      try check(
-        AudioObjectGetPropertyData(device, &address, 0, nil, &size, &streams), "Read streams")
+    var device = AudioObjectID(0)
+    try HAL.check(
+      AudioHardwareCreateAggregateDevice(configuration as CFDictionary, &device),
+      "Creating the private aggregate device")
+    return device
+  }
+
+  /// The render callback assumes Float32 stereo pairs: one per tap in, one out.
+  /// The device-level stream format describes only the first stream, so check each.
+  private func verifyStreams() throws {
+    let expectations = [
+      (kAudioDevicePropertyScopeInput, 2 * taps.count),
+      (kAudioDevicePropertyScopeOutput, 2),
+    ]
+    for (scope, expectedChannels) in expectations {
+      let streams = try HAL.readObjects(kAudioDevicePropertyStreams, of: device, scope: scope)
+      guard !streams.isEmpty else { throw AudioError("The audio device has no streams") }
       var channels = 0
-      for stream in streams.prefix(Int(size) / 4) {
-        let f = try get(stream, kAudioStreamPropertyVirtualFormat, AudioStreamBasicDescription())
-        guard f.mFormatID == kAudioFormatLinearPCM, f.mFormatFlags & kAudioFormatFlagIsFloat != 0,
-          f.mBitsPerChannel == 32, f.mSampleRate == output.rate
-        else { throw Failure("Expected Float32 at \(output.rate) Hz, got \(f)") }
-        channels += Int(f.mChannelsPerFrame)
+      for stream in streams {
+        let format = try HAL.read(
+          kAudioStreamPropertyVirtualFormat, of: stream, as: AudioStreamBasicDescription())
+        guard format.mFormatID == kAudioFormatLinearPCM,
+          format.mFormatFlags & kAudioFormatFlagIsFloat != 0, format.mBitsPerChannel == 32,
+          format.mSampleRate == output.sampleRate
+        else { throw AudioError("Expected Float32 at \(output.sampleRate) Hz, got \(format)") }
+        channels += Int(format.mChannelsPerFrame)
       }
-      let expected = scope == kAudioDevicePropertyScopeInput ? 2 * taps.count : 2
-      guard channels == expected else {
-        throw Failure("Expected \(expected) channels, found \(channels)")
+      guard channels == expectedChannels else {
+        throw AudioError("Expected \(expectedChannels) channels, found \(channels)")
       }
     }
-    try check(installRenderer(device, engine, &callback), "Register render callback")
-    guard try Output.current() == output else { throw Failure("Output changed") }
-    try check(AudioDeviceStart(device, callback), "Start playback")
   }
+
+  /// Tears down the device and taps. The renderer keeps its statistics.
   public func stop() {
-    if let callback {
-      AudioDeviceStop(device, callback)
-      AudioDeviceDestroyIOProcID(device, callback)
-      self.callback = nil
+    if let procID {
+      AudioDeviceStop(device, procID)
+      AudioDeviceDestroyIOProcID(device, procID)
+      self.procID = nil
     }
     if device != 0 {
       AudioHardwareDestroyAggregateDevice(device)
@@ -222,58 +229,5 @@ public final class Route {
     }
     for tap in taps.reversed() { AudioHardwareDestroyProcessTap(tap) }
     taps.removeAll()
-  }
-  deinit {
-    stop()
-    engineDelete(engine)
-  }
-}
-
-extension Output {
-  static let volumeKey = kAudioHardwareServiceDeviceProperty_VirtualMainVolume
-  public var isPhysical: Bool {
-    transport != kAudioDeviceTransportTypeVirtual && transport != kAudioDeviceTransportTypeAggregate
-      && !name.lowercased().contains("eqmac")
-  }
-  public func volume() throws -> Float {
-    try get(id, Self.volumeKey, Float(0), kAudioDevicePropertyScopeOutput)
-  }
-  public func muted() throws -> Bool {
-    try get(id, kAudioDevicePropertyMute, UInt32(0), kAudioDevicePropertyScopeOutput) != 0
-  }
-  private func write<T>(_ key: UInt32, _ value: T) throws {
-    guard try Self.current().uid == uid else { throw Failure("Output changed") }
-    var a = AudioObjectPropertyAddress(
-      mSelector: key, mScope: kAudioDevicePropertyScopeOutput, mElement: 0)
-    var copy = value
-    try withUnsafePointer(to: &copy) {
-      try check(
-        AudioObjectSetPropertyData(id, &a, 0, nil, UInt32(MemoryLayout<T>.size), $0),
-        "Adjust volume")
-    }
-  }
-  public func setVolume(_ level: Float) throws { try write(Self.volumeKey, min(1, max(0, level))) }
-  public func setMuted(_ muted: Bool) throws {
-    try write(kAudioDevicePropertyMute, UInt32(muted ? 1 : 0))
-  }
-}
-public struct AudioClient: Equatable {
-  public let id: UInt32, pid: pid_t, bundle: String, playing: Bool
-  public static func list() throws -> [AudioClient] {
-    var a = AudioObjectPropertyAddress(
-      mSelector: kAudioHardwarePropertyProcessObjectList, mScope: kAudioObjectPropertyScopeGlobal,
-      mElement: 0)
-    var size: UInt32 = 0
-    try check(AudioObjectGetPropertyDataSize(system, &a, 0, nil, &size), "Find audio clients")
-    var ids = [UInt32](repeating: 0, count: Int(size) / 4)
-    guard !ids.isEmpty else { return [] }
-    try check(AudioObjectGetPropertyData(system, &a, 0, nil, &size, &ids), "Read audio clients")
-    return ids.prefix(Int(size) / 4).compactMap { id in
-      guard let pid = try? get(id, kAudioProcessPropertyPID, pid_t(0)), pid > 0, pid != getpid()
-      else { return nil }
-      return AudioClient(
-        id: id, pid: pid, bundle: (try? string(id, kAudioProcessPropertyBundleID)) ?? "",
-        playing: (try? get(id, kAudioProcessPropertyIsRunningOutput, UInt32(0))) == 1)
-    }
   }
 }

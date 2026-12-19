@@ -56,15 +56,15 @@ struct NumberEntry: View {
   }
 }
 
-/// A small on/off pill used for the EQ and IEM comparison toggles.
+/// A small on/off pill for the EQ and IEM comparison toggles.
 struct LayerToggle: View {
   let name: String
-  let enabled: Bool
-  let available: Bool
+  let isOn: Bool
+  let isAvailable: Bool
   let action: () -> Void
 
   var body: some View {
-    let checked = enabled && available
+    let checked = isOn && isAvailable
     Button(action: action) {
       Text(name).font(.system(size: 11, weight: .semibold))
         .foregroundStyle(checked ? Color.white : Color.primary)
@@ -78,7 +78,7 @@ struct LayerToggle: View {
             Color.primary.opacity(checked ? 0 : 0.42), lineWidth: 0.9)
         )
         .contentShape(Rectangle())
-    }.buttonStyle(.plain).disabled(!available)
+    }.buttonStyle(.plain).disabled(!isAvailable)
       .accessibilityLabel(name).accessibilityValue(checked ? "On" : "Off")
   }
 }

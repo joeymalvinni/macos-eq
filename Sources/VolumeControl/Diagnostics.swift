@@ -2,148 +2,185 @@ import AppKit
 import AudioEngine
 import SwiftUI
 
-/// Command-line modes of the app binary, used for hardware checks and
-/// screenshots. See AUDIO.md for how the checks are run.
+/// Command-line modes of the app binary for hardware checks and screenshots.
+/// AUDIO.md describes how the checks are run.
 @MainActor enum Diagnostics {
-  /// Runs the mode named in `arguments`, if any. Returns true when one ran
-  /// and the app should exit instead of launching.
+  enum Mode {
+    static let checkResponse = "--check-response"
+    static let checkMixer = "--check-mixer"
+    static let snapshot = "--snapshot"
+  }
+
+  /// Runs the mode named in `arguments`, if any. Returns true when one ran and
+  /// the app should exit instead of launching.
   static func run(_ arguments: [String], app: NSApplication) -> Bool {
     #if DEBUG
-      if arguments.contains("--snapshot") {
+      if arguments.contains(Mode.snapshot) {
         snapshot(arguments, app: app)
         return true
       }
     #endif
-    let check: (() throws -> Void)?
-    if arguments.contains("--check-response") {
-      check = { try verifyResponse(arguments) }
-    } else if arguments.contains("--check-mixer") {
-      check = { try verifyMixer(arguments) }
+    let check: () throws -> Void
+    if arguments.contains(Mode.checkResponse) {
+      check = { try checkResponse(arguments) }
+    } else if arguments.contains(Mode.checkMixer) {
+      check = { try checkMixer(arguments) }
     } else {
-      check = nil
+      return false
     }
-    guard let check else { return false }
     do {
       try check()
     } catch {
-      print("Check failed: \(error)")
+      print("Check failed: \(error.localizedDescription)")
       exit(1)
     }
     return true
   }
 
-  /// Plays nothing itself. `Tools/CheckRoute --tone` plays an 80 Hz, −80 dBFS
-  /// sine, and only that PID is tapped. Compares the measured level change of
-  /// each EQ and profile setting against the plan's predicted response.
-  static func verifyResponse(_ arguments: [String]) throws {
+  /// The client of the test player whose PID is the last argument.
+  private static func testClient(_ arguments: [String]) throws -> AudioClient {
     guard let pid = pid_t(arguments.last ?? ""),
-      let source = try AudioClient.list().first(where: { $0.pid == pid })
-    else { throw Failure("Missing tone player") }
-    let player = Player()
-    guard let output = player.output, output.isBuiltInHeadphones else {
-      throw Failure("Expected wired output")
-    }
+      let client = try AudioClient.all().first(where: { $0.pid == pid })
+    else { throw AudioError("Missing test player") }
+    return client
+  }
+
+  private static func wiredOutput() throws -> Output {
+    let output = try Output.current()
+    guard output.isBuiltInHeadphones else { throw AudioError("Expected wired output") }
+    return output
+  }
+
+  /// `Tools/CheckRoute --tone` plays an 80 Hz, −80 dBFS sine, and only that
+  /// process is tapped. Compares the measured level change of each EQ layer
+  /// and profile against the plan's predicted response.
+  static func checkResponse(_ arguments: [String]) throws {
+    let source = try testClient(arguments)
+    let output = try wiredOutput()
+    let model = AppModel()
     let lock = try SessionLock()
     defer { withExtendedLifetime(lock) {} }
-    let initial = try AudioEngine.Settings().plan(rate: output.rate)
-    let route = try Route(output: output, plan: initial, isolatedClient: source.id)
+    let route = try Route(
+      output: output, plan: Settings().plan(sampleRate: output.sampleRate),
+      layout: .isolated(source.id))
     defer { route.stop() }
-    func measure() throws -> Double {
+
+    func measureDB() throws -> Double {
       Thread.sleep(forTimeInterval: 0.35)
-      _ = route.takePeak()
+      _ = route.takeIntervalPeak()
       Thread.sleep(forTimeInterval: 0.15)
-      let peak = Double(route.takePeak())
-      guard peak > 0, try Output.current() == output else { throw Failure("No wired signal") }
+      let peak = Double(route.takeIntervalPeak())
+      guard peak > 0, try Output.current() == output else { throw AudioError("No wired signal") }
       return 20 * log10(peak)
     }
-    let flat = try measure()
+    let flat = try measureDB()
     print(String(format: "Flat %.3f dBFS", flat))
-    guard abs(flat + 80) < 0.2 else { throw Failure("Unexpected test signal") }
+    guard abs(flat + 80) < 0.2 else { throw AudioError("Unexpected test signal") }
+
     func check(_ name: String) throws {
-      guard let plan = player.eq.curve, player.warning == nil, route.submit(plan) else {
-        throw Failure("Cannot apply \(name)")
+      guard model.warning == nil, let plan = model.eq.curve else {
+        throw AudioError("Cannot apply \(name)")
       }
-      let measured = try measure() - flat
-      let expected = plan.preamp + plan.response(80)
+      try route.play(plan)
+      while route.hasPendingPlan {
+        Thread.sleep(forTimeInterval: 0.016)
+        route.applyPendingPlan()
+      }
+      let measured = try measureDB() - flat
+      let expected = plan.preampDB + plan.responseDB(at: 80)
       print(
         name,
         String(
           format: "measured %+.3f dB, expected %+.3f dB, preamp %+.3f dB", measured, expected,
-          plan.preamp))
-      guard abs(measured - expected) < 0.1 else { throw Failure("Unexpected response") }
+          plan.preampDB))
+      guard abs(measured - expected) < 0.1 else { throw AudioError("Unexpected response") }
     }
-    // No polling, persistence or connection to other apps during this check.
     try check("Saved")
-    player.eq.compare(eq: false)
+    model.eq.setAudibleLayers(.headphoneCorrection)
     try check("IEM only")
-    player.eq.compare(eq: true, iem: false)
+    model.eq.setAudibleLayers(.personalEQ)
     try check("EQ only")
-    player.eq.compare(eq: false)
+    model.eq.setAudibleLayers([])
     try check("Bypass both")
-    for choice in EQDocument.headphones where choice.profile != nil {
-      player.eq.setProfile(choice.profile)
+    for choice in EQDocument.headphoneChoices where choice.profile != nil {
+      model.eq.setProfile(choice.profile)
       try check(choice.title)
     }
-    print("\(route.frames) frames, \(route.errors) errors, \(route.discontinuities) gaps")
-    guard route.errors == 0, route.discontinuities == 0 else { throw Failure("Routing error") }
+    let stats = route.stats
+    print("\(stats.frames) frames, \(stats.errors) errors, \(stats.discontinuities) gaps")
+    guard stats.errors == 0, stats.discontinuities == 0 else { throw AudioError("Routing error") }
   }
 
-  /// Takes the PID of the quiet `Tools/CheckRoute` test player and checks
-  /// that the mixer reads it on its own bus at the expected level.
-  static func verifyMixer(_ arguments: [String]) throws {
-    guard let pid = pid_t(arguments.last ?? ""),
-      let test = try AudioClient.list().first(where: { $0.pid == pid })
-    else { throw Failure("Missing test player") }
-    let output = try Output.current()
-    guard output.isBuiltInHeadphones else {
-      throw Failure("Expected wired output")
-    }
+  /// Checks that the mixer reads the quiet `Tools/CheckRoute` test player on
+  /// its own bus at the expected level.
+  static func checkMixer(_ arguments: [String]) throws {
+    let test = try testClient(arguments)
+    let output = try wiredOutput()
     print(
-      "Output volume readable: \((try? output.volume()) != nil), mute readable: \((try? output.muted()) != nil)"
+      "Output volume readable: \((try? output.volume()) != nil), mute readable: \((try? output.isMuted()) != nil)"
     )
     let lock = try SessionLock()
     defer { withExtendedLifetime(lock) {} }
     let route = try Route(
-      output: output, settings: AudioEngine.Settings(), groups: [[test.id]], levels: [0.5])
+      output: output, plan: Settings().plan(sampleRate: output.sampleRate),
+      layout: .system(separating: [Route.MixGroup(clients: [test.id], level: 0.5)]))
     defer { route.stop() }
     print("ready")
-    fflush(nil)
-    var high: Float = 0
+    fflush(stdout)
+    var inputPeak: Float = 0
     for _ in 0..<160 {
       Thread.sleep(forTimeInterval: 0.01)
-      high = max(high, route.inputPeak(0))
+      inputPeak = max(inputPeak, route.inputPeak(ofGroup: 0))
     }
+    let stats = route.stats
     print(
-      "Input peak \(high), output peak \(route.peak), \(route.frames) frames, \(route.errors) errors, \(route.discontinuities) gaps"
+      "Input peak \(inputPeak), output peak \(stats.heldPeak), \(stats.frames) frames, \(stats.errors) errors, \(stats.discontinuities) gaps"
     )
-    // The test stimulus peaks near 0.00025. Bus peaks are measured before the bus gain.
-    guard high > 0.0002, high < 0.00026, route.errors == 0, route.frames > UInt64(output.rate)
-    else { throw Failure("Unexpected mixer input") }
+    // The stimulus peaks near 0.00025, and bus peaks are measured before the bus gain.
+    guard inputPeak > 0.0002, inputPeak < 0.00026, stats.errors == 0,
+      stats.frames > UInt64(output.sampleRate)
+    else { throw AudioError("Unexpected mixer input") }
   }
 
   #if DEBUG
-    /// Renders the panel to the PNG path given as the last argument.
+    /// Renders the panel to the PNG path given as the last argument. `--dark`
+    /// uses the dark appearance and `--editor` opens the band editor.
     static func snapshot(_ arguments: [String], app: NSApplication) {
       if arguments.contains("--dark") {
         app.appearance = NSAppearance(named: .darkAqua)
       }
-      let player = Player()
-      player.eq.setBands(
+      let model = AppModel(audio: SnapshotAudio(), defaults: nil)
+      model.eq.setBands(
         EQDocument.defaultWiredPreset.bands, select: arguments.contains("--editor") ? 1 : nil)
-      player.volume.level = 0.64
-      player.volume.canAdjust = true
-      let host = NSHostingView(rootView: Panel(model: player).fixedSize())
+      let host = NSHostingView(rootView: Panel(model: model).fixedSize())
       let window = NSWindow(
         contentRect: NSRect(origin: .zero, size: host.fittingSize), styleMask: .borderless,
         backing: .buffered, defer: false)
       window.contentView = host
       window.backgroundColor = NSColor(srgbRed: 0.7, green: 0.84, blue: 1, alpha: 1)
       window.layoutIfNeeded()
-      if let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
-        host.cacheDisplay(in: host.bounds, to: rep)
-        try! rep.representation(using: .png, properties: [:])!.write(
+      guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
+      host.cacheDisplay(in: host.bounds, to: bitmap)
+      do {
+        try bitmap.representation(using: .png, properties: [:])?.write(
           to: URL(fileURLWithPath: arguments.last!))
+      } catch {
+        print("Snapshot failed: \(error.localizedDescription)")
+        exit(1)
       }
+    }
+
+    /// Wired headphones at 48 kHz and 64% volume, with nothing playing.
+    private final class SnapshotAudio: AudioSystem {
+      private let output = Output(
+        id: 1, uid: Output.builtInHeadphonesUID, name: "External Headphones", sampleRate: 48000,
+        transport: 0)
+
+      func defaultOutput() -> Output? { output }
+      func volume(of output: Output) -> OutputVolume.State? { .init(level: 0.64, isMuted: false) }
+      func setVolume(_ level: Float, of output: Output) throws {}
+      func setMuted(_ muted: Bool, of output: Output) throws {}
+      func sources(keeping previous: [Source]) throws -> [Source] { [] }
     }
   #endif
 }

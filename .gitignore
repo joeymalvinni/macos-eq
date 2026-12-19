@@ -1,2 +1,5 @@
 .build/
+.swiftpm/
+xcuserdata/
+.DS_Store
 /listening.json

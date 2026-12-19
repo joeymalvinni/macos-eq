@@ -2,7 +2,8 @@
 import PackageDescription
 
 let package = Package(
-  name: "VolumeControl", platforms: [.macOS(.v15)],
+  name: "VolumeControl",
+  platforms: [.macOS(.v15)],
   products: [
     .library(name: "AudioEngine", targets: ["AudioEngine"]),
     .executable(name: "eq", targets: ["eq"]),
@@ -12,14 +13,18 @@ let package = Package(
     .target(name: "DSP", linkerSettings: [.linkedFramework("CoreAudio")]),
     .target(name: "AudioEngine", dependencies: ["DSP"]),
     .executableTarget(
-      name: "eq", dependencies: ["AudioEngine"],
+      name: "eq",
+      dependencies: ["AudioEngine"],
+      exclude: ["Info.plist"],
       linkerSettings: [
+        // Embeds the usage description that audio capture permission requires.
         .unsafeFlags([
-          "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__info_plist", "-Xlinker",
-          "Info.plist",
+          "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__info_plist",
+          "-Xlinker", "Sources/eq/Info.plist",
         ])
       ]),
     .executableTarget(name: "VolumeControl", dependencies: ["AudioEngine"]),
-    .testTarget(name: "PanelTests", dependencies: ["VolumeControl", "AudioEngine"]),
     .testTarget(name: "AudioTests", dependencies: ["AudioEngine", "DSP"]),
-  ], cxxLanguageStandard: .cxx17)
+    .testTarget(name: "AppTests", dependencies: ["VolumeControl", "AudioEngine"]),
+  ],
+  cxxLanguageStandard: .cxx17)

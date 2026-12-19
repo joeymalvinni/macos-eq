@@ -1,91 +1,93 @@
-import AppKit
 import AudioEngine
 import Combine
+import Foundation
 
-/// An app playing audio, grouping all of its Core Audio client processes.
-struct Source: Identifiable, Equatable {
-  let id: String, name: String, clients: [UInt32], url: URL?
-
-  /// Lists apps that are playing, plus any in `previous` that still have a
-  /// client process, so a paused app keeps its row.
-  static func current(previous: [Source]) throws -> [Source] {
-    struct Entry { let key: String, name: String, client: AudioClient, url: URL? }
-    let entries = try AudioClient.list().compactMap { client -> Entry? in
-      let app = NSRunningApplication(processIdentifier: client.pid)
-      let bundleURL = app?.bundleURL
-      // Chromium audio runs in a helper nested under the top-level app.
-      let url = bundleURL.flatMap { u -> URL? in
-        guard let end = u.path.range(of: ".app/") else { return u }
-        return URL(fileURLWithPath: String(u.path[..<end.upperBound]))
-      }
-      let key = url?.path ?? (client.bundle.isEmpty ? "pid-\(client.pid)" : client.bundle)
-      let name =
-        url?.deletingPathExtension().lastPathComponent ?? app?.localizedName ?? client.bundle
-      guard !name.isEmpty else { return nil }
-      return Entry(key: key, name: name, client: client, url: url)
-    }
-    return Dictionary(grouping: entries, by: { $0.key }).compactMap { key, items in
-      guard let first = items.first,
-        items.contains(where: { $0.client.playing }) || previous.contains(where: { $0.id == key })
-      else { return nil }
-      return Source(
-        id: key, name: first.name, clients: items.map { $0.client.id }.sorted(), url: first.url)
-    }.sorted { ($0.name, $0.id) < ($1.name, $1.id) }
-  }
-}
-
-/// Per-app volume levels and mutes. Levels are kept until the output changes.
+/// Per-app levels and mutes, kept until the output changes.
 @MainActor final class AppMixer: ObservableObject {
-  static let scanInterval: TimeInterval = 0.9
+  static let scanInterval = Duration.milliseconds(900)
 
   @Published private(set) var sources: [Source] = []
   /// Slider positions by source id. Missing means 100%.
-  @Published private(set) var levels: [String: Float] = [:]
-  @Published private(set) var muted = Set<String>()
+  @Published private(set) var sliderLevels: [String: Float] = [:]
+  @Published private(set) var mutedIDs = Set<String>()
   /// Called after a level, mute or source list change, so routing can follow.
   var onChange: (() -> Void)?
-  private var lastScan = Date.distantPast
+  private let audio: AudioSystem
+  private var lastScan: ContinuousClock.Instant?
+
+  init(audio: AudioSystem) {
+    self.audio = audio
+  }
 
   /// The gain actually applied, including mute.
-  func level(_ id: String) -> Float { muted.contains(id) ? 0 : sliderLevel(id) }
-  func sliderLevel(_ id: String) -> Float { levels[id] ?? 1 }
-  var hasAdjustments: Bool { !levels.isEmpty || !muted.isEmpty }
-  /// Sources that need their own mixer bus.
-  var adjusted: [Source] { sources.filter { level($0.id) < 1 } }
+  func level(of id: String) -> Float { mutedIDs.contains(id) ? 0 : sliderLevel(of: id) }
+  func sliderLevel(of id: String) -> Float { sliderLevels[id] ?? 1 }
+  func isMuted(_ id: String) -> Bool { mutedIDs.contains(id) }
+  var hasAdjustments: Bool { !sliderLevels.isEmpty || !mutedIDs.isEmpty }
 
-  func setLevel(_ id: String, _ value: Float) {
-    levels[id] = value
-    muted.remove(id)
+  func setLevel(_ level: Float, of id: String) {
+    sliderLevels[id] = level
+    mutedIDs.remove(id)
     onChange?()
   }
 
-  /// Mutes, unmutes, or restores a source whose slider is at zero.
+  /// Unmuting a source whose slider sits at zero restores it to 100%.
   func toggleMute(_ id: String) {
-    if muted.contains(id) {
-      muted.remove(id)
-    } else if levels[id] == 0 {
-      levels[id] = 1
+    if mutedIDs.contains(id) {
+      mutedIDs.remove(id)
+    } else if sliderLevels[id] == 0 {
+      sliderLevels[id] = 1
     } else {
-      muted.insert(id)
+      mutedIDs.insert(id)
     }
     onChange?()
   }
 
-  func refreshSources() throws { sources = try Source.current(previous: sources) }
+  func refreshSources() throws {
+    sources = try audio.sources(keeping: sources)
+    lastScan = .now
+  }
 
   /// Rescans at most every `scanInterval` and reports a changed list.
-  func rescanIfDue() {
-    guard Date().timeIntervalSince(lastScan) > Self.scanInterval else { return }
-    lastScan = Date()
-    if let list = try? Source.current(previous: sources), list != sources {
-      sources = list
-      onChange?()
-    }
+  func rescanIfDue(now: ContinuousClock.Instant = .now) {
+    if let lastScan, now - lastScan < Self.scanInterval { return }
+    lastScan = now
+    guard let list = try? audio.sources(keeping: sources), list != sources else { return }
+    sources = list
+    onChange?()
   }
 
   func reset() {
-    levels = [:]
-    muted = []
+    sliderLevels = [:]
+    mutedIDs = []
     sources = []
+    lastScan = nil
+  }
+
+  struct Routing: Equatable {
+    var separated: [Source]
+    /// Adjusted sources left at full level because the engine has no bus for them.
+    var overflow: [Source] = []
+  }
+
+  /// The sources the route should mix separately, or nil when `routed` already
+  /// covers every adjusted source. Rebuilding a route briefly interrupts
+  /// processing, so routed sources keep their bus until processing stops and
+  /// sources that merely stop playing never trigger a rebuild.
+  func routing(replacing routed: [Source]) -> Routing? {
+    let adjusted = sources.filter { level(of: $0.id) < 1 }
+    let isCovered = { (source: Source) in
+      routed.contains { $0.id == source.id && Set(source.clients).isSubset(of: $0.clients) }
+    }
+    guard !adjusted.allSatisfy(isCovered) else { return nil }
+    let latest = Dictionary(sources.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    var wanted = routed.map { latest[$0.id] ?? $0 }
+    for source in adjusted where !wanted.contains(where: { $0.id == source.id }) {
+      wanted.append(source)
+    }
+    let limit = Route.maximumSeparateGroups
+    return Routing(
+      separated: Array(wanted.prefix(limit)),
+      overflow: wanted.dropFirst(limit).filter { level(of: $0.id) < 1 })
   }
 }

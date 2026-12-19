@@ -88,7 +88,8 @@ func measure(
   try check(AudioHardwareCreateProcessTap(desc, &tap))
   defer { AudioHardwareDestroyProcessTap(tap) }
   let config: [String: Any] = [
-    kAudioAggregateDeviceNameKey: "Volume Control Check", kAudioAggregateDeviceUIDKey: UUID().uuidString,
+    kAudioAggregateDeviceNameKey: "Volume Control Check",
+    kAudioAggregateDeviceUIDKey: UUID().uuidString,
     kAudioAggregateDeviceIsPrivateKey: true, kAudioAggregateDeviceMainSubDeviceKey: physical,
     kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: physical]],
     kAudioAggregateDeviceTapListKey: [

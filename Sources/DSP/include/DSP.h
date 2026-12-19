@@ -5,73 +5,61 @@ extern "C" {
 #endif
 
 enum {
-  /// Maximum number of biquad sections in one filter chain.
   DSPMaxBands = 64,
-  /// Maximum number of mixer inputs: the system mix plus excluded app groups.
-  DSPMaxMixBuses = 32,
+  DSPMaxBuses = 32,
+  DSPMinSampleRate = 32000,
+  DSPMaxSampleRate = 384000,
+  DSPMaxSpectrumFrames = 32768,
 };
 
-/// Normalized biquad coefficients (a0 == 1).
+// Normalized biquad coefficients, a0 == 1.
 typedef struct {
   double b0, b1, b2, a1, a2;
 } DSPBiquad;
 
+// Finite coefficients with both poles inside the unit circle.
+bool DSPBiquadIsUsable(DSPBiquad);
+
+typedef CF_CLOSED_ENUM(int, DSPLoadResult){
+    DSPLoadAccepted,
+    DSPLoadBusy,
+    DSPLoadInvalid,
+};
+
 typedef struct {
   unsigned long long frames, errors, discontinuities;
-  /// Session maximum of the post-limiter 4x reconstructed peak, linear.
-  float peak;
-  /// Largest limiter gain reduction in the last callback, as 1 - gain.
-  float reduction;
+  float heldPeak;
 } DSPStats;
 
 typedef struct DSPEngine DSPEngine;
 
-// MARK: Lifetime
+// Returns NULL for an unsupported sample rate or bus count. Bus 0 carries the
+// remaining system mix, and each further bus carries one separately mixed app.
+DSPEngine *DSPEngineCreate(double sampleRate, int busCount);
+void DSPEngineDestroy(DSPEngine *);
+int DSPEngineLatency(const DSPEngine *);
 
-/// Returns NULL when the sample rate is not finite or outside 8 kHz to 768 kHz.
-DSPEngine *engineCreate(double sampleRate);
-void engineDelete(DSPEngine *);
-/// Look-ahead delay added by the limiter, in frames.
-int latencyFrames(DSPEngine *);
+// Call from one control thread. While the previous chain is still pending the
+// result is DSPLoadBusy. A ceiling of 0 disables the limiter.
+DSPLoadResult DSPEngineLoad(DSPEngine *, const DSPBiquad *sections, int count,
+                            double leftGain, double rightGain, double ceiling);
+bool DSPEngineSetBusGain(DSPEngine *, int bus, float gain);
+float DSPEngineBusPeak(const DSPEngine *, int bus);
 
-// MARK: Configuration (one control thread)
+bool DSPEngineMix(DSPEngine *, const AudioBufferList *input,
+                  AudioBufferList *output);
+void DSPEngineRenderInterleaved(DSPEngine *, const float *input, float *output,
+                                int frames);
+OSStatus DSPEngineInstall(DSPEngine *, AudioDeviceID device,
+                          AudioDeviceIOProcID *procID);
 
-/// Publishes a complete filter chain. The renderer crossfades to it.
-/// `ceiling` is the linear limiter ceiling, or 0 to disable the limiter.
-/// Returns false for invalid input, or while the previous chain is still
-/// pending. Retry after the current transition.
-bool configureEngine(DSPEngine *, const DSPBiquad *sections, int count,
-                     double leftGain, double rightGain, double ceiling);
+DSPStats DSPEngineStats(const DSPEngine *);
+float DSPEngineTakeIntervalPeak(DSPEngine *);
 
-/// Sets the number of mixer inputs. Only valid before rendering starts.
-bool setBusCount(DSPEngine *, int count);
-/// Thread-safe. Gain is linear in [0, 1] and ramps over 15 ms.
-bool setBusGain(DSPEngine *, int bus, float gain);
-float busPeak(DSPEngine *, int bus);
-
-// MARK: Rendering
-
-/// Mixes the input buses, then processes them into a stereo output.
-/// The first input pair is the remaining system mix. Each following pair
-/// belongs to one group of processes excluded from that first tap.
-bool mixBuffers(DSPEngine *, const AudioBufferList *input,
-                AudioBufferList *output);
-/// Processes interleaved stereo. Used for offline rendering and tests.
-void renderStereo(DSPEngine *, const float *input, float *output, int frames);
-/// Registers the engine as the device's IO callback.
-OSStatus installRenderer(AudioDeviceID device, DSPEngine *,
-                         AudioDeviceIOProcID *callback);
-
-// MARK: Metering
-
-DSPStats readStats(DSPEngine *);
-/// Maximum absolute output sample since the previous call. Single consumer.
-float takeOutputPeak(DSPEngine *);
-
-/// Spectrum capture for one UI consumer. Reads copy the latest window of
-/// output samples, overlapping earlier reads, without blocking the renderer.
-void enableSpectrum(DSPEngine *, bool enabled);
-bool readSpectrumWindow(DSPEngine *, float *left, float *right, int frames);
+// A single consumer reads the latest window of output samples. Reads may
+// overlap earlier ones and never block the renderer.
+void DSPEngineEnableSpectrum(DSPEngine *, bool enabled);
+bool DSPEngineReadSpectrum(DSPEngine *, float *left, float *right, int frames);
 
 #ifdef __cplusplus
 }

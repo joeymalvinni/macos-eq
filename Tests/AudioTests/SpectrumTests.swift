@@ -1,64 +1,74 @@
-import DSP
 import XCTest
 
 @testable import AudioEngine
 
-extension AudioTests {
-  func testSpectrumFollowsFrequencyAcrossRatesAndStereoPhase() throws {
+final class SpectrumTests: XCTestCase {
+  private func peakFrequency(_ levels: [Float], sampleRate: Double) throws -> (Double, Float) {
+    let highest = try XCTUnwrap(levels.max())
+    let index = try XCTUnwrap(levels.firstIndex(of: highest))
+    let range = AudibleRange.frequencies(at: sampleRate)
+    let fraction = Double(index) / Double(levels.count - 1)
+    return (range.lowerBound * pow(range.upperBound / range.lowerBound, fraction), highest)
+  }
+
+  func testPeakFollowsFrequencyAcrossRatesAndStereoPhase() throws {
     for rate in [32000.0, 44100, 48000, 96000, 192000, 384000] {
-      let engine = engineCreate(rate)!
-      defer { engineDelete(engine) }
-      try Settings().plan(rate: rate).apply(engine)
-      let meter = try XCTUnwrap(Spectrum(rate: rate))
-      enableSpectrum(engine, true)
-      let count = Int(rate * 0.14)
-      for hz in [80.0, 1000, 12000] {
-        var input = [Float](repeating: 0, count: count * 2)
-        for i in 0..<count {
-          input[i * 2] = Float(0.2 * sin(2 * Double.pi * hz * Double(i) / rate))
+      let renderer = try Renderer(sampleRate: rate)
+      renderer.load(try Settings().plan(sampleRate: rate))
+      let analyzer = try XCTUnwrap(SpectrumAnalyzer(sampleRate: rate))
+      renderer.setSpectrumCapture(true)
+      let frames = Int(rate * 0.14)
+      for frequency in [80.0, 1000, 12000] {
+        var input = [Float](repeating: 0, count: frames * 2)
+        for i in 0..<frames {
+          input[i * 2] = Float(0.2 * sin(2 * Double.pi * frequency * Double(i) / rate))
           input[i * 2 + 1] = -input[i * 2]
         }
-        var output = input
-        renderStereo(engine, input, &output, Int32(count))
-        let levels = meter.read(engine)
-        let highest = try XCTUnwrap(levels.max())
-        let index = try XCTUnwrap(levels.firstIndex(of: highest))
-        let frequency =
-          20 * pow(min(20000, rate / 2 - 1) / 20, Double(index) / Double(levels.count - 1))
-        XCTAssertEqual(frequency, hz, accuracy: max(12, hz * 0.055), "at \\(rate) Hz")
-        XCTAssertGreaterThan(highest, 0.4)
+        _ = renderer.render(input)
+        let (measured, level) = try peakFrequency(analyzer.levels(from: renderer), sampleRate: rate)
+        XCTAssertEqual(measured, frequency, accuracy: max(12, frequency * 0.055), "at \(rate) Hz")
+        XCTAssertGreaterThan(level, 0.4)
       }
     }
   }
 
-  func testSpectrumReflectsFilteringWithoutChangingOutput() throws {
+  func testReflectsFilteringWithoutChangingOutput() throws {
     let rate = 44100.0
-    var settings = Settings()
-    settings.bands = [Band(.peak, 1000, -18, 1)]
-    func measure(_ s: Settings) throws -> Float {
-      let engine = engineCreate(rate)!
-      defer { engineDelete(engine) }
-      let spectrum = try XCTUnwrap(Spectrum(rate: rate))
-      try s.plan(rate: rate).apply(engine)
-      let input = tone(1000, 0.5)
-      let expected = try render(s, input)
-      var output = input
-      XCTAssertTrue(spectrum.read(engine).isEmpty)
-      enableSpectrum(engine, true)
-      renderStereo(engine, input, &output, Int32(input.count / 2))
-      let latency = 2 * Int(latencyFrames(engine))
+    func measure(_ settings: Settings) throws -> Float {
+      let renderer = try Renderer(sampleRate: rate)
+      let analyzer = try XCTUnwrap(SpectrumAnalyzer(sampleRate: rate))
+      renderer.load(try settings.plan(sampleRate: rate))
+      let input = tone(1000, amplitude: 0.5)
+      let expected = try render(settings, input)
+      XCTAssertTrue(analyzer.levels(from: renderer).isEmpty)
+      renderer.setSpectrumCapture(true)
+      let output = renderer.render(input)
+      let latency = 2 * renderer.latency
       XCTAssertTrue(output.dropFirst(latency).elementsEqual(expected.dropLast(latency)))
-      let peak = try XCTUnwrap(spectrum.read(engine).max())
-      let silent = [Float](repeating: 0, count: input.count)
-      renderStereo(engine, silent, &output, Int32(input.count / 2))
-      for _ in 0..<40 { _ = spectrum.read(engine) }
-      XCTAssertEqual(spectrum.read(engine).max(), 0)
-      enableSpectrum(engine, false)
-      XCTAssertTrue(spectrum.read(engine).isEmpty)
-      enableSpectrum(engine, true)
-      XCTAssertTrue(spectrum.read(engine).isEmpty)
+      let peak = try XCTUnwrap(analyzer.levels(from: renderer).max())
+      _ = renderer.render([Float](repeating: 0, count: input.count))
+      for _ in 0..<40 { _ = analyzer.levels(from: renderer) }
+      XCTAssertEqual(analyzer.levels(from: renderer).max(), 0)
+      renderer.setSpectrumCapture(false)
+      XCTAssertTrue(analyzer.levels(from: renderer).isEmpty)
+      renderer.setSpectrumCapture(true)
+      XCTAssertTrue(analyzer.levels(from: renderer).isEmpty, "nothing new since capture resumed")
       return peak
     }
-    XCTAssertGreaterThan(try measure(Settings()) - measure(settings), 0.1)
+    let cut = Settings(bands: [Band(.peak, frequency: 1000, gainDB: -18, q: 1)])
+    XCTAssertGreaterThan(try measure(Settings()) - measure(cut), 0.1)
+  }
+
+  func testReadsTheLatestWindowAfterTheBufferWraps() throws {
+    let rate = 48000.0
+    let renderer = try Renderer(sampleRate: rate)
+    renderer.load(try Settings().plan(sampleRate: rate))
+    let analyzer = try XCTUnwrap(SpectrumAnalyzer(sampleRate: rate))
+    renderer.setSpectrumCapture(true)
+    _ = renderer.render(
+      Array(repeating: tone(200, amplitude: 0.2, sampleRate: rate), count: 6).flatMap { $0 })
+    _ = renderer.render(tone(5000, amplitude: 0.2, sampleRate: rate))
+    let (measured, _) = try peakFrequency(analyzer.levels(from: renderer), sampleRate: rate)
+    XCTAssertEqual(measured, 5000, accuracy: 5000 * 0.055)
   }
 }

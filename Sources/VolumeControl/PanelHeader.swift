@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 
 /// Headphone profile menu, mixer toggle and power button.
 struct HeaderBar: View {
-  @ObservedObject var model: Player
+  @ObservedObject var model: AppModel
   @Environment(\.colorScheme) private var scheme
   private var accent: Color { Palette.accent(scheme) }
 
@@ -13,26 +13,26 @@ struct HeaderBar: View {
       profileMenu
       Spacer(minLength: 6)
       IconButton(
-        systemName: "slider.horizontal.3", label: model.mixer ? "Show equalizer" : "App mixer",
+        systemName: "slider.horizontal.3", label: model.showsMixer ? "Show equalizer" : "App mixer",
         size: 16
       ) {
-        model.mixer.toggle()
+        model.showsMixer.toggle()
         model.poll()
       }
-      .foregroundStyle(model.mixer ? accent : Color.primary)
+      .foregroundStyle(model.showsMixer ? accent : Color.primary)
       .background(
-        model.mixer
+        model.showsMixer
           ? (scheme == .dark ? Color.white.opacity(0.12) : accent.opacity(0.16)) : Color.clear,
         in: RoundedRectangle(cornerRadius: 8)
       )
-      .accessibilityValue(model.mixer ? "Mixer" : "Equalizer")
+      .accessibilityValue(model.showsMixer ? "Mixer" : "Equalizer")
       powerButton
     }
   }
 
   private var profileMenu: some View {
     Menu {
-      ForEach(EQDocument.headphones, id: \.title) { choice in
+      ForEach(EQDocument.headphoneChoices, id: \.title) { choice in
         Button {
           model.eq.setProfile(choice.profile)
         } label: {
@@ -41,7 +41,7 @@ struct HeaderBar: View {
           } else {
             Text(choice.title)
           }
-        }.disabled(!model.eq.fits(choice.profile))
+        }.disabled(!model.eq.canUse(choice.profile))
       }
       Divider()
       Button("Import AutoEq…") { importProfile() }
@@ -56,14 +56,14 @@ struct HeaderBar: View {
   }
 
   private var powerButton: some View {
-    let label = model.active ? "Stop processing" : "Start processing"
+    let label = model.isProcessing ? "Stop processing" : "Start processing"
     return Button {
-      model.toggle()
+      model.toggleProcessing()
     } label: {
       Image(systemName: "power").font(.system(size: 15, weight: .semibold))
         .frame(width: 29, height: 29)
-        .foregroundStyle(model.active ? Color.white : Color.primary)
-        .background(model.active ? Palette.action : Color.primary.opacity(0.14), in: Circle())
+        .foregroundStyle(model.isProcessing ? Color.white : Color.primary)
+        .background(model.isProcessing ? Palette.action : Color.primary.opacity(0.14), in: Circle())
     }.buttonStyle(.plain).help(label).accessibilityLabel(label)
   }
 
@@ -73,28 +73,29 @@ struct HeaderBar: View {
     guard picker.runModal() == .OK, let url = picker.url else { return }
     do {
       model.eq.setProfile(
-        try Profile.autoEQ(
-          name: url.deletingPathExtension().lastPathComponent,
-          text: String(contentsOf: url, encoding: .utf8)))
-    } catch { model.warning = String(describing: error) }
+        try AutoEQ.profile(
+          named: url.deletingPathExtension().lastPathComponent,
+          from: String(contentsOf: url, encoding: .utf8)))
+    } catch { model.warning = error.localizedDescription }
   }
 }
 
 /// Mute button, system volume slider and the boost control.
 struct VolumeRow: View {
-  @ObservedObject var model: Player
+  @ObservedObject var model: AppModel
   @Environment(\.colorScheme) private var scheme
   private var volume: OutputVolume { model.volume }
 
   var body: some View {
     HStack(spacing: 12) {
       IconButton(
-        systemName: volume.muted || volume.level == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill",
-        label: volume.muted ? "Unmute" : "Mute", size: 16
+        systemName: volume.isMuted || volume.level == 0
+          ? "speaker.slash.fill" : "speaker.wave.2.fill",
+        label: volume.isMuted ? "Unmute" : "Mute", size: 16
       ) { volume.toggleMute() }
       .disabled(!volume.canAdjust)
-      Slider(value: Binding(get: { volume.level }, set: { volume.set($0) }), in: 0...1)
-        .controlSize(.regular).tint(Palette.accent(scheme)).opacity(volume.muted ? 0.45 : 1)
+      Slider(value: Binding(get: { volume.level }, set: { volume.setLevel($0) }), in: 0...1)
+        .controlSize(.regular).tint(Palette.accent(scheme)).opacity(volume.isMuted ? 0.45 : 1)
         .accessibilityLabel("System volume")
         .disabled(!volume.canAdjust)
       Text(volume.canAdjust ? "\(Int((volume.level * 100).rounded()))%" : "—")
@@ -108,11 +109,12 @@ struct VolumeRow: View {
 
 /// The Wave + button, showing the current boost and opening a slider popover.
 struct BoostControl: View {
-  @ObservedObject var model: Player
+  @ObservedObject var model: AppModel
   @State private var editing = false
   @Environment(\.colorScheme) private var scheme
   private var eq: EQDocument { model.eq }
-  private static let range = Settings.boostRange
+  private static let range = Settings.boostPercentRange
+  private var isBoosted: Bool { eq.boostPercent > Self.range.lowerBound }
 
   var body: some View {
     Button {
@@ -122,17 +124,22 @@ struct BoostControl: View {
         Image(systemName: "waveform.badge.plus")
           .symbolRenderingMode(.monochrome)
           .font(.system(size: 14, weight: .medium))
-        if eq.boost > 100 {
-          Text("\(eq.boost)%").font(.system(size: 12, weight: .semibold)).monospacedDigit()
+        if isBoosted {
+          Text("\(eq.boostPercent)%").font(.system(size: 12, weight: .semibold)).monospacedDigit()
         }
       }
-      .foregroundStyle(eq.boost == 100 ? Color.primary : Palette.accent(scheme))
+      .foregroundStyle(isBoosted ? Palette.accent(scheme) : Color.primary)
       .frame(minWidth: 26, minHeight: 28).contentShape(Rectangle())
     }
-    .buttonStyle(.plain).disabled(!model.active)
-    .help("Boost · \(eq.boost)%").accessibilityLabel("Boost").accessibilityValue("\(eq.boost)%")
+    .buttonStyle(.plain).disabled(!model.isProcessing)
+    .help("Boost · \(eq.boostPercent)%").accessibilityLabel("Boost").accessibilityValue(
+      "\(eq.boostPercent)%"
+    )
     .contextMenu {
-      Button("Reset Boost to 100%") { eq.setBoost(100) }.disabled(eq.boost == 100)
+      Button("Reset Boost to \(Self.range.lowerBound)%") {
+        eq.setBoost(percent: Self.range.lowerBound)
+      }
+      .disabled(!isBoosted)
     }
     .popover(isPresented: $editing, arrowEdge: .bottom) { popover }
   }
@@ -142,18 +149,19 @@ struct BoostControl: View {
       HStack {
         Text("Boost").fontWeight(.medium)
         Spacer()
-        Text("\(eq.boost)%").monospacedDigit().fontWeight(.semibold)
-        Text(String(format: "%+.1f dB", eq.settings.trim)).foregroundStyle(.secondary)
+        Text("\(eq.boostPercent)%").monospacedDigit().fontWeight(.semibold)
+        Text(String(format: "%+.1f dB", eq.settings.boostDB)).foregroundStyle(.secondary)
           .monospacedDigit()
       }
       Slider(
-        value: Binding(get: { Double(eq.boost) }, set: { eq.setBoost(Int($0.rounded())) }),
+        value: Binding(
+          get: { Double(eq.boostPercent) }, set: { eq.setBoost(percent: Int($0.rounded())) }),
         in: Double(Self.range.lowerBound)...Double(Self.range.upperBound), step: 1
       ).accessibilityLabel("Boost percentage")
       HStack {
-        Button("\(Self.range.lowerBound)%") { eq.setBoost(Self.range.lowerBound) }
+        Button("\(Self.range.lowerBound)%") { eq.setBoost(percent: Self.range.lowerBound) }
         Spacer()
-        Button("\(Self.range.upperBound)%") { eq.setBoost(Self.range.upperBound) }
+        Button("\(Self.range.upperBound)%") { eq.setBoost(percent: Self.range.upperBound) }
       }.buttonStyle(.plain).font(.system(size: 12))
     }
     .padding(16).frame(width: 236)

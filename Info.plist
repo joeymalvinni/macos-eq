@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.macos-eq.engine</string>
+<key>CFBundleName</key><string>Volume Control</string>
+<key>NSAudioCaptureUsageDescription</key><string>Process system playback locally for headphone EQ and volume control.</string>
+</dict></plist>

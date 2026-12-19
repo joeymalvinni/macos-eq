@@ -41,7 +41,7 @@ extension Profile {
     builtIns.first { $0.id == id }?.profile
   }
 
-  // See AUDIO.md for the measurements, targets and fit behind these curves.
+  // See docs/audio.md for the measurements, targets and fit behind these curves.
   public static let zero3 = Profile(
     name: "7Hz × Crinacle Zero:3",
     source: "Boizoff, Harman 2019 v2 approximation • https://freqgraph.com/7hz/zero-3",

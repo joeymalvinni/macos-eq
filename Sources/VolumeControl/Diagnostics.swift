@@ -3,7 +3,7 @@ import AudioEngine
 import SwiftUI
 
 /// Command-line modes of the app binary for hardware checks and screenshots.
-/// AUDIO.md describes how the checks are run.
+/// docs/audio.md describes how the checks are run.
 @MainActor enum Diagnostics {
   enum Mode {
     static let checkResponse = "--check-response"
@@ -151,7 +151,7 @@ import SwiftUI
       }
       let model = AppModel(audio: SnapshotAudio(), defaults: nil)
       model.eq.setBands(
-        EQDocument.defaultWiredPreset.bands, select: arguments.contains("--editor") ? 1 : nil)
+        EQDocument.presets[0].bands, select: arguments.contains("--editor") ? 1 : nil)
       let host = NSHostingView(rootView: Panel(model: model).fixedSize())
       let window = NSWindow(
         contentRect: NSRect(origin: .zero, size: host.fittingSize), styleMask: .borderless,

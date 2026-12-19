@@ -10,12 +10,14 @@ import XCTest
     AppModel(audio: audio, defaults: defaults)
   }
 
-  func testWiredHeadphonesStartWithTheDefaultCurve() {
-    let eq = makeModel().eq
-    XCTAssertEqual(eq.settings.profile, .zero3)
-    XCTAssertEqual(eq.settings.bands, EQDocument.defaultWiredPreset.bands)
-    XCTAssertEqual(eq.presetName, EQDocument.defaultWiredPreset.name)
-    XCTAssertEqual(eq.profileTitle, "7Hz Zero:3")
+  func testNewWiredHeadphonesStartFlatWithoutCorrection() throws {
+    let model = makeModel(defaults: try temporaryDefaults(self))
+    XCTAssertFalse(model.isProcessing)
+    XCTAssertEqual(model.eq.settings, Settings())
+    XCTAssertEqual(model.eq.presetName, "Flat")
+    XCTAssertEqual(model.eq.profileTitle, "No correction")
+    XCTAssertEqual(model.eq.boostPercent, 100)
+    XCTAssertEqual(try model.eq.playbackPlan().preampDB, 0)
   }
 
   func testEditorOnlyOpensForExplicitSelection() throws {
@@ -131,7 +133,7 @@ import XCTest
       forKey: "curve.\(Output.builtInHeadphonesUID)")
     let model = makeModel(defaults: defaults)
     XCTAssertTrue(model.warning?.contains("Couldn't load the saved EQ") == true)
-    XCTAssertEqual(model.eq.settings.bands, EQDocument.defaultWiredPreset.bands)
+    XCTAssertEqual(model.eq.settings, Settings())
     XCTAssertNotNil(model.eq.curve)
   }
 

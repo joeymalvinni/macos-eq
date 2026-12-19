@@ -47,7 +47,6 @@ struct HeadphoneChoice {
         Band(.highShelf, frequency: 4300, gainDB: 3, q: 0.7),
       ]),
   ]
-  static let defaultWiredPreset = presets[0]
   static let customPresetName = "Custom"
   static let noCorrectionTitle = "No correction"
   static let headphoneChoices =
@@ -140,9 +139,6 @@ struct HeadphoneChoice {
       problems.append(
         "Couldn't load the saved EQ for this output (\(error.localizedDescription)). Using defaults. Editing will replace the saved EQ."
       )
-    }
-    if value == nil, output?.isBuiltInHeadphones == true {
-      value = Settings(profile: .zero3, bands: Self.defaultWiredPreset.bands)
     }
     settings = value ?? Settings()
     do {

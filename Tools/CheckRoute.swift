@@ -1,4 +1,4 @@
-// Standalone integration check. Compile with the embedded audio usage description (see AUDIO.md).
+// Standalone integration check. Compile with the embedded audio usage description (see docs/audio.md).
 import AVFoundation
 import CoreAudio
 import Foundation

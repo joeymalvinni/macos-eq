@@ -34,6 +34,7 @@ import XCTest
   func testOutputChangeLoadsThatOutputsCurve() {
     let audio = FakeAudioSystem()
     let model = AppModel(audio: audio, defaults: nil)
+    model.eq.setProfile(.zero3)
     XCTAssertEqual(model.eq.settings.profile, .zero3)
     model.apps.setLevel(0.5, of: "app")
     audio.output = .speakers

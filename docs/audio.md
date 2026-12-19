@@ -16,7 +16,7 @@ Both designs use Core Audio's hardware abstraction layer (HAL). Apple's [tap exa
 | Failure | With [mutedWhenTapped](https://developer.apple.com/documentation/coreaudio/catapmutebehavior) direct audio can resume on teardown. Losing preamp attenuation can make playback louder. | A virtual device may stay selected with no active renderer, leaving the user with silence. Provide a watchdog and restore the prior output only if the user hasn't already chosen another. |
 | Delay | Fixed DSP buffer of 164 frames at 44.1 kHz, about 3.72 ms. HAL, device and application buffering add to this. | Same DSP delay plus transport and scheduling. Measure round-trip delay before claiming an improvement. |
 
-### What changed on this Mac
+### Built-in headphone test
 
 Apple describes [drift correction as resampling](https://support.apple.com/guide/audio-midi-setup/ams094c7edb4/mac). Equal nominal rates alone do not prove a shared clock. This engine taps stream zero of the very device it uses as aggregate primary. Previously it requested correction unconditionally. The built-in route now requests it off. Other transports retain their earlier setting until they can be tested. The host rejects mismatched tap rates and non-stereo aggregate formats. It logs timestamp discontinuities separately from malformed buffers.
 
@@ -31,7 +31,7 @@ This is a source-to-tap measurement. The residual includes any fractional delay 
 
 ### Reproduce the check
 
-Run from the project root after building. Select the wired jack with eqMac stopped. The diagnostic does not change devices, system volume or eqMac state. It exits with a failure if the uncorrected path doesn't null. macOS may ask for capture permission.
+Run from the project root after [building the app](installation.md#build-from-source). Select the wired jack with eqMac stopped. The diagnostic does not change devices, system volume or eqMac state. It exits with a failure if the uncorrected path doesn't null. macOS may ask for capture permission.
 
 ```sh
 swiftc -O Tools/CheckRoute.swift -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker Sources/eq/Info.plist -o .build/check-route
@@ -52,13 +52,14 @@ The presets assume passive 3.5 mm earphones. A USB-C DSP cable can apply its own
 - [Moondrop CHU II](https://freqgraph.com/moondrop/chu-ii) uses three Boizoff IEC 711 curves. The page labels its target as an over-ear curve, so that target was excluded.
 - [Moondrop CHU III](https://freqgraph.com/moondrop/chu-3) uses one iemocean and two Boizoff IEC 711 curves. Its Harman in-ear 2019 v2 target is the reference for both Moondrop fits.
 
-I read the plotted left/right averages on a log-frequency axis, normalized each trace and the target at 500 Hz and took the median target-minus-measurement difference at each frequency. The filters approximate that difference before preamp. At 44.1 kHz the RMS fit residual across 93 points spaced 1/12 octave from 20 Hz to about 4.06 kHz was 0.16 dB for CHU II and 0.20 dB for CHU III. Those figures describe agreement with the plotted curves, not the accuracy achievable in a particular ear. Several traces come from the same reviewer and represent different ear tips. Above 4 kHz the corrections intentionally undershoot the plotted boosts and avoid narrow resonance cancellation.
+The fit uses the plotted left/right averages on a logarithmic frequency axis. After normalization at 500 Hz, the median difference between the target and the traces at each frequency determines the correction. The filters approximate that difference before preamp. At 44.1 kHz the RMS fit residual across 93 points spaced 1/12 octave from 20 Hz to about 4.06 kHz was 0.16 dB for CHU II and 0.20 dB for CHU III. Those figures describe agreement with the plotted curves, not the accuracy achievable in a particular ear. Several traces come from the same reviewer and represent different ear tips. Above 4 kHz the corrections intentionally undershoot the plotted boosts and avoid narrow resonance cancellation.
 
 ## DSP checks
 
-Run the accelerated offline stress check with the following commands.
+From the project root, run the accelerated offline stress check.
 
 ```sh
+mkdir -p .build
 clang++ -std=c++17 -O3 -ISources/DSP/include Tools/Soak.cpp Sources/DSP/Engine.cpp -framework CoreAudio -o .build/soak
 .build/soak
 ```

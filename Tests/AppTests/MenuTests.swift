@@ -89,6 +89,8 @@ import XCTest
 
   func testQuickMenu() throws {
     let model = AppModel(audio: FakeAudioSystem(), defaults: nil)
+    XCTAssertEqual(model.quickMenu {}.item(withTitle: "IEM Correction")?.isEnabled, false)
+    model.eq.setProfile(.zero3)
     model.eq.setBoost(percent: 125)
     let menu = model.quickMenu { model.showsMixer = true }
     choose("Reset Boost to 100%", in: menu)

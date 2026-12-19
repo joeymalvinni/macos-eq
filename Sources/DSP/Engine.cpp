@@ -6,425 +6,612 @@
 #include <vector>
 
 namespace {
-constexpr int bands = 64, taps = 32;
-struct Frame {
-  double v[2]{};
+
+constexpr int kChannels = 2;
+constexpr int kMaxBands = DSPMaxBands;
+constexpr double kMinSampleRate = 8000, kMaxSampleRate = 768000;
+
+constexpr double kCrossfadeSeconds = 0.015;
+constexpr double kLimiterAttackSeconds = 0.003;
+constexpr double kLimiterReleaseSeconds = 0.1;
+// A changed filter chain runs silently until its slowest pole decays to
+// -80 dB, capped for extreme Q.
+constexpr double kSettleLevel = 1e-4;
+constexpr double kMaxSettleSeconds = 0.2;
+
+struct StereoFrame {
+  double channel[kChannels]{};
 };
-struct Bank {
-  Section c[bands]{};
-  double z[bands][2][2]{};
-  double gain[2]{1, 1};
-  int count = 0;
+
+// MARK: Filter chain
+
+struct FilterChain {
+  DSPBiquad coefficients[kMaxBands]{};
+  // Transposed direct form II state: [band][channel][z1, z2].
+  double state[kMaxBands][kChannels][2]{};
+  double channelGain[kChannels]{1, 1};
+  int bandCount = 0;
+  // Linear limiter ceiling. 0 disables the limiter.
   double ceiling = 0;
-  int settle = 0;
-  Frame run(Frame x) {
-    for (int i = 0; i < count; i++) {
-      const auto &b = c[i];
-      for (int ch = 0; ch < 2; ch++) {
-        auto &s = z[i][ch];
-        double a = x.v[ch], y = b.b0 * a + s[0];
-        s[0] = b.b1 * a - b.a1 * y + s[1];
-        s[1] = b.b2 * a - b.a2 * y;
-        x.v[ch] = y;
+  int settleFrames = 0;
+
+  StereoFrame process(StereoFrame frame) {
+    for (int band = 0; band < bandCount; band++) {
+      const DSPBiquad &c = coefficients[band];
+      for (int ch = 0; ch < kChannels; ch++) {
+        double *z = state[band][ch];
+        double x = frame.channel[ch], y = c.b0 * x + z[0];
+        z[0] = c.b1 * x - c.a1 * y + z[1];
+        z[1] = c.b2 * x - c.a2 * y;
+        frame.channel[ch] = y;
       }
     }
-    for (int j = 0; j < 2; j++)
-      x.v[j] *= gain[j];
-    return x;
+    for (int ch = 0; ch < kChannels; ch++)
+      frame.channel[ch] *= channelGain[ch];
+    return frame;
+  }
+
+  // Keep the state of leading bands that did not change, so a trim or balance
+  // edit does not restart the EQ's low-frequency history. Returns how many
+  // bands were carried over.
+  int inheritUnchangedState(const FilterChain &previous) {
+    int shared = 0;
+    for (int band = 0; band < std::min(previous.bandCount, bandCount); ++band) {
+      if (std::memcmp(&previous.coefficients[band], &coefficients[band],
+                      sizeof(DSPBiquad)))
+        break;
+      std::memcpy(state[band], previous.state[band], sizeof(state[band]));
+      ++shared;
+    }
+    return shared;
   }
 };
-} // namespace
-struct Bus {
-  std::atomic<float> target{1}, peak{0};
-  double gain = 1, goal = 1, delta = 0;
-  int remaining = 0;
-  void prepare(int length, bool initial) {
-    double value = target.load(std::memory_order_relaxed);
-    if (initial)
-      gain = goal = value;
-    if (value != goal) {
-      goal = value;
-      remaining = length;
-      delta = (goal - gain) / length;
+
+int settleFramesFor(const DSPBiquad &section, double sampleRate) {
+  double discriminant = section.a1 * section.a1 - 4 * section.a2;
+  double radius = discriminant < 0
+                      ? std::sqrt(section.a2)
+                      : (std::abs(section.a1) + std::sqrt(discriminant)) / 2;
+  if (radius <= 0 || radius >= 1)
+    return 0;
+  double seconds = std::log(kSettleLevel) / std::log(radius) / sampleRate;
+  return int(std::min(kMaxSettleSeconds, seconds) * sampleRate);
+}
+
+bool isFinite(const DSPBiquad &s) {
+  return std::isfinite(s.b0) && std::isfinite(s.b1) && std::isfinite(s.b2) &&
+         std::isfinite(s.a1) && std::isfinite(s.a2);
+}
+
+// MARK: True-peak interpolation
+
+// Windowed-sinc interpolator that reconstructs the three intermediate phases
+// of a 4x oversampled signal.
+struct Interpolator {
+  static constexpr int taps = 32;
+  static constexpr int phases = 3;
+  double kernel[phases][taps]{};
+
+  Interpolator() {
+    constexpr int center = taps / 2 - 1;
+    for (int phase = 0; phase < phases; phase++) {
+      double total = 0;
+      for (int i = 0; i < taps; i++) {
+        double x = M_PI * (i - center - (phase + 1) * .25);
+        // Blackman window over the kernel span.
+        double window = .42 + .5 * std::cos(x / (taps / 2)) +
+                        .08 * std::cos(x / (taps / 4));
+        total += kernel[phase][i] = std::sin(x) / x * window;
+      }
+      for (double &k : kernel[phase])
+        k /= total;
     }
   }
-  double advance() {
-    if (remaining > 0) {
-      gain += delta;
-      if (--remaining == 0)
-        gain = goal;
+
+  // Highest absolute sample or reconstructed inter-sample value ending at
+  // `newest` in a circular history buffer.
+  double peak(const StereoFrame *history, int length, int newest) const {
+    const StereoFrame &latest = history[newest];
+    double high =
+        std::max(std::fabs(latest.channel[0]), std::fabs(latest.channel[1]));
+    StereoFrame interpolated[phases]{};
+    int index = newest;
+    for (int i = 0; i < taps; i++) {
+      const StereoFrame &sample = history[index];
+      for (int phase = 0; phase < phases; phase++)
+        for (int ch = 0; ch < kChannels; ch++)
+          interpolated[phase].channel[ch] += kernel[phase][i] * sample.channel[ch];
+      if (--index < 0)
+        index = length - 1;
+    }
+    for (const StereoFrame &frame : interpolated)
+      for (double value : frame.channel)
+        high = std::max(high, std::fabs(value));
+    return high;
+  }
+};
+
+// MARK: Limiter
+
+// Stereo-linked look-ahead true-peak limiter. Holds across the delay line,
+// smooths the attack and releases both channels together.
+struct Limiter {
+  const int attackFrames;
+  const double releaseCoefficient;
+  std::vector<StereoFrame> delayLine;
+  int delayPosition = 0;
+  // Two adjacent windows cover every peak still in the look-ahead line, so a
+  // slightly smaller second peak also constrains release. This uses bounded
+  // work per frame and holds for at most two windows.
+  double windowGain = 1, previousWindowGain = 1;
+  int windowPosition = 0;
+  double envelope = 1;
+  // Moving average of attenuation over the attack time.
+  std::vector<double> attenuation;
+  double attenuationSum = 0;
+  int attenuationPosition = 0;
+
+  explicit Limiter(double sampleRate)
+      : attackFrames(int(sampleRate * kLimiterAttackSeconds)),
+        releaseCoefficient(std::exp(-1 / (sampleRate * kLimiterReleaseSeconds))),
+        delayLine(attackFrames + Interpolator::taps),
+        attenuation(attackFrames) {}
+
+  int latency() const { return int(delayLine.size()); }
+  // Current gain reduction, as 1 - gain.
+  double reduction() const { return attenuationSum / attackFrames; }
+
+  StereoFrame process(StereoFrame input, double ceiling,
+                      const Interpolator &interpolator) {
+    StereoFrame output = delayLine[delayPosition];
+    delayLine[delayPosition] = input;
+    const double high =
+        ceiling > 0 ? interpolator.peak(delayLine.data(), latency(), delayPosition)
+                    : 0;
+    if (++delayPosition == latency())
+      delayPosition = 0;
+
+    double target = ceiling > 0 && high > ceiling ? ceiling / high : 1;
+    windowGain = std::min(windowGain, target);
+    envelope = std::min({previousWindowGain, windowGain,
+                         1 - (1 - envelope) * releaseCoefficient});
+    if (++windowPosition == latency() + Interpolator::taps) {
+      previousWindowGain = windowGain;
+      windowGain = 1;
+      windowPosition = 0;
+    }
+
+    attenuationSum -= attenuation[attenuationPosition];
+    attenuation[attenuationPosition] = 1 - envelope;
+    attenuationSum += attenuation[attenuationPosition];
+    if (++attenuationPosition == attackFrames)
+      attenuationPosition = 0;
+
+    double gain = std::clamp(1 - attenuationSum / attackFrames, 0., 1.);
+    for (double &value : output.channel)
+      value *= gain;
+    return output;
+  }
+};
+
+// Held maximum of the reconstructed output peak, including peaks that span
+// two callbacks.
+struct PeakMeter {
+  StereoFrame history[Interpolator::taps]{};
+  int position = 0;
+  double held = 0;
+
+  void add(StereoFrame frame, const Interpolator &interpolator) {
+    history[position] = frame;
+    held = std::max(held, interpolator.peak(history, Interpolator::taps, position));
+    position = (position + 1) % Interpolator::taps;
+  }
+};
+
+// MARK: Mixer
+
+struct MixBus {
+  std::atomic<float> targetGain{1}, peak{0};
+  double gain = 1, rampGoal = 1, rampStep = 0;
+  int rampRemaining = 0;
+
+  // Called once per callback. Starts a new linear ramp if the target moved.
+  void beginCallback(int rampFrames, bool firstCallback) {
+    double target = targetGain.load(std::memory_order_relaxed);
+    if (firstCallback)
+      gain = rampGoal = target;
+    if (target != rampGoal) {
+      rampGoal = target;
+      rampRemaining = rampFrames;
+      rampStep = (rampGoal - gain) / rampFrames;
+    }
+  }
+
+  double nextGain() {
+    if (rampRemaining > 0) {
+      gain += rampStep;
+      if (--rampRemaining == 0)
+        gain = rampGoal;
     }
     return gain;
   }
 };
+
+// MARK: Spectrum capture
+
 // The UI retains the last FFT window so subsequent reads can overlap it.
 // If the UI stalls, drop visual samples until it catches up. Never wait for it.
 struct SpectrumBuffer {
   static constexpr unsigned capacity = 65536;
   struct Sample {
-    float l, r;
+    float left, right;
   } samples[capacity]{};
   std::atomic<bool> enabled{false};
-  std::atomic<unsigned> write{0}, read{0};
+  std::atomic<unsigned> writeIndex{0}, readIndex{0};
 
-  void push(const float *l, const float *r, int stride, int count) {
+  void push(const float *left, const float *right, int stride, int count) {
     if (!enabled.load(std::memory_order_acquire))
       return;
-    const auto end = write.load(std::memory_order_relaxed);
-    const auto used = end - read.load(std::memory_order_acquire);
+    const auto end = writeIndex.load(std::memory_order_relaxed);
+    const auto used = end - readIndex.load(std::memory_order_acquire);
     const auto n = std::min(unsigned(count), capacity - used);
     for (unsigned i = 0; i < n; ++i)
-      samples[(end + i) % capacity] = {l[i * stride], r[i * stride]};
-    write.store(end + n, std::memory_order_release);
+      samples[(end + i) % capacity] = {left[i * stride], right[i * stride]};
+    writeIndex.store(end + n, std::memory_order_release);
   }
 };
-struct Engine {
-  SpectrumBuffer spectrum;
-  int busCount = 1;
-  Bus buses[maxMixBuses];
-  // One control thread publishes a complete bank. Only the callback touches
-  // live filter state.
-  Bank current, next, mail;
-  std::atomic<bool> ready{false};
-  std::atomic<unsigned long long> frames{0}, errors{0}, discontinuities{0};
-  double expectedInput = 0, expectedOutput = 0;
-  bool haveTimestamps = false;
-  std::atomic<float> peak{0}, reduction{0}, intervalPeak{0};
-  int warm = 0, fade = 0, fadeLength, attack, pos = 0, windowFrames = 0;
-  double windowGain = 1, priorGain = 1;
-  double release, envelope = 1, sum = 0, kernel[3][taps]{};
-  std::vector<Frame> delay;
-  std::vector<double> attenuation;
-  int index = 0;
-  Frame meter[taps]{};
-  int meterPos = 0;
-  double heldPeak = 0;
-  double sampleRate;
-  Engine(double rate)
-      : fadeLength(rate * .015), attack(rate * .003),
-        release(exp(-1 / (rate * .1))), delay(attack + taps),
-        attenuation(attack), sampleRate(rate) {
-    // Windowed sinc reconstructs the three intermediate phases at 4x.
-    for (int p = 0; p < 3; p++) {
-      double total = 0;
-      for (int i = 0; i < taps; i++) {
-        double x = M_PI * (i - 15 - (p + 1) * .25);
-        total += kernel[p][i] =
-            sin(x) / x * (.42 + .5 * cos(x / 16) + .08 * cos(x / 8));
-      }
-      for (auto &k : kernel[p])
-        k /= total;
-    }
-  }
-  double reconstructedPeak(const Frame *history, int length, int newest) const {
-    const auto &y = history[newest];
-    double high = std::max(fabs(y.v[0]), fabs(y.v[1]));
-    Frame interp[3]{};
-    int k = newest;
-    for (int i = 0; i < taps; i++) {
-      const auto &a = history[k];
-      for (int p = 0; p < 3; p++)
-        for (int j = 0; j < 2; j++)
-          interp[p].v[j] += kernel[p][i] * a.v[j];
-      if (--k < 0)
-        k = length - 1;
-    }
-    for (auto a : interp)
-      for (double v : a.v)
-        high = std::max(high, fabs(v));
-    return high;
-  }
-  Frame process(Frame x) {
-    if (!fade && ready.load(std::memory_order_acquire)) {
-      next = mail;
-      // A trim or balance edit must not restart the EQ's low-frequency history.
-      int shared = 0;
-      for (int i = 0; i < std::min(current.count, next.count); ++i) {
-        if (std::memcmp(&current.c[i], &next.c[i], sizeof(Section)))
-          break;
-        std::memcpy(next.z[i], current.z[i], sizeof(next.z[i]));
-        ++shared;
-      }
-      ready.store(false, std::memory_order_release);
-      // A changed cascade first processes live input off-mix. Never copy
-      // unrelated delay state into a different pole pair.
-      warm = shared < next.count ? next.settle : 0;
-      fade = fadeLength;
-    }
-    Frame y = current.run(x);
-    double limit = current.ceiling;
-    if (fade) {
-      Frame n = next.run(x);
-      if (warm > 0) {
-        --warm;
-      } else {
-        if (next.ceiling > 0 && (limit == 0 || next.ceiling < limit))
-          limit = next.ceiling;
-        double w = double(--fade) / fadeLength;
-        w = w * w * (3 - 2 * w);
-        for (int j = 0; j < 2; j++)
-          y.v[j] = y.v[j] * w + n.v[j] * (1 - w);
-        if (!fade)
-          current = next;
-      }
-    }
-    Frame out = delay[pos];
-    delay[pos] = y;
-    const double high =
-        limit > 0 ? reconstructedPeak(delay.data(), int(delay.size()), pos) : 0;
-    if (++pos == int(delay.size()))
-      pos = 0;
-    // Hold across the delay, smooth the attack over 3 ms and release together
-    // in stereo.
-    double target = limit > 0 && high > limit ? limit / high : 1;
-    // Two adjacent windows cover every peak still in the look-ahead line.
-    // A slightly smaller second peak must constrain release too. This uses
-    // bounded work per frame and holds for at most two windows.
-    windowGain = std::min(windowGain, target);
-    envelope = std::min({priorGain, windowGain, 1 - (1 - envelope) * release});
-    if (++windowFrames == int(delay.size()) + taps) {
-      priorGain = windowGain;
-      windowGain = 1;
-      windowFrames = 0;
-    }
-    sum -= attenuation[index];
-    attenuation[index] = 1 - envelope;
-    sum += attenuation[index];
-    if (++index == attack)
-      index = 0;
-    double g = std::clamp(1 - sum / attack, 0., 1.);
-    for (double &v : out.v)
-      v *= g;
-    // Measure post-limiter samples, including peaks spanning two callbacks.
-    meter[meterPos] = out;
-    heldPeak = std::max(heldPeak, reconstructedPeak(meter, taps, meterPos));
-    meterPos = (meterPos + 1) % taps;
-    return out;
-  }
+
+// A pair of channel pointers into an AudioBufferList.
+struct StereoView {
+  float *left = nullptr, *right = nullptr;
+  int stride = 0, frames = 0;
 };
-Engine *engineCreate(double rate) { return new Engine(rate); }
-void engineDelete(Engine *e) { delete e; }
-int latencyFrames(Engine *e) { return int(e->delay.size()); }
-bool configureEngine(Engine *e, const Section *s, int count, double l, double r,
-                     double ceiling) {
-  if (count < 0 || count > bands || e->ready.load(std::memory_order_acquire))
-    return false;
-  Bank b{};
-  b.count = count;
-  b.gain[0] = l;
-  b.gain[1] = r;
-  b.ceiling = ceiling;
-  // Estimate time to -80 dB from the slowest pole on the control thread.
-  // Cap the wait for extreme Q. The existing chain stays audible throughout.
-  for (int i = 0; i < count; ++i) {
-    const auto &a = s[i];
-    double d = a.a1 * a.a1 - 4 * a.a2;
-    double radius =
-        d < 0 ? std::sqrt(a.a2) : (std::abs(a.a1) + std::sqrt(d)) / 2;
-    if (radius > 0 && radius < 1) {
-      double seconds = std::log(1e-4) / std::log(radius) / e->sampleRate;
-      b.settle = std::max(b.settle, int(std::min(.2, seconds) * e->sampleRate));
-    }
-  }
-  if (count)
-    std::copy_n(s, count, b.c);
-  e->mail = b;
-  e->ready.store(true, std::memory_order_release);
-  return true;
-}
-void enableSpectrum(Engine *e, bool enabled) {
-  auto &s = e->spectrum;
-  if (enabled)
-    s.read.store(s.write.load(std::memory_order_acquire), std::memory_order_release);
-  s.enabled.store(enabled, std::memory_order_release);
-}
-bool readSpectrumWindow(Engine *e, float *l, float *r, int count) {
-  auto &s = e->spectrum;
-  if (!s.enabled.load() || count <= 0 || unsigned(count) > s.capacity / 2)
-    return false;
-  const auto end = s.write.load(std::memory_order_acquire);
-  if (end - s.read.load(std::memory_order_relaxed) < unsigned(count))
-    return false;
-  const auto start = end - unsigned(count);
-  for (int i = 0; i < count; ++i) {
-    const auto &sample = s.samples[(start + i) % s.capacity];
-    l[i] = sample.l;
-    r[i] = sample.r;
-  }
-  s.read.store(start, std::memory_order_release);
-  return true;
-}
-float takeOutputPeak(Engine *e) {
-  return e->intervalPeak.exchange(0, std::memory_order_relaxed);
-}
-Stats readStats(Engine *e) {
-  return {e->frames.load(), e->errors.load(), e->discontinuities.load(),
-          e->peak.load(), e->reduction.load()};
-}
-static void render(Engine *e, const float *l, const float *r, int stride,
-                   float *ol, float *orr, int os, int n) {
-  double red = 0, peak = 0;
-  if (e->frames.load() == 0 && e->ready.load()) {
-    e->current = e->mail;
-    e->ready.store(false);
-  }
-  for (int i = 0; i < n; i++) {
-    Frame x{{l[i * stride], r[i * stride]}};
-    for (auto &v : x.v)
-      if (!std::isfinite(v))
-        v = 0;
-    Frame y = e->process(x);
-    ol[i * os] = y.v[0];
-    orr[i * os] = y.v[1];
-    peak = std::max(peak, std::max(std::abs(y.v[0]), std::abs(y.v[1])));
 
-    red = std::max(red, e->sum / e->attack);
-  }
-  e->spectrum.push(ol, orr, os, n);
-  // Only the renderer raises the peak. The UI can only reset it to zero.
-  if (peak > e->intervalPeak.load(std::memory_order_relaxed))
-    e->intervalPeak.store(float(peak), std::memory_order_relaxed);
-  e->peak.store(e->heldPeak);
-  e->reduction.store(red);
-  e->frames.fetch_add(n);
-}
-void renderStereo(Engine *e, const float *in, float *out, int n) {
-  render(e, in, in + 1, 2, out, out + 1, 2, n);
-}
-static bool stereo(const AudioBufferList *b, float *&l, float *&r, int &stride,
-                   int &n) {
-  if (!b || !b->mNumberBuffers)
+// Accepts one interleaved stereo buffer or two mono buffers.
+bool viewStereo(const AudioBufferList *list, StereoView &view) {
+  if (!list || !list->mNumberBuffers)
     return false;
-  auto &a = b->mBuffers[0];
-  stride = a.mNumberChannels;
-  if (!a.mData || (stride != 1 && stride != 2) ||
-      b->mNumberBuffers * stride != 2)
+  const AudioBuffer &first = list->mBuffers[0];
+  view.stride = first.mNumberChannels;
+  if (!first.mData || (view.stride != 1 && view.stride != 2) ||
+      list->mNumberBuffers * view.stride != kChannels)
     return false;
-  l = (float *)a.mData;
-  n = a.mDataByteSize / (4 * stride);
-  if (stride == 2)
-    r = l + 1;
-  else {
-    auto &other = b->mBuffers[1];
-    r = (float *)other.mData;
-    if (!r || other.mNumberChannels != 1 ||
-        other.mDataByteSize != a.mDataByteSize)
-      return false;
-  }
-  return true;
-}
-
-bool setBusCount(Engine *e, int count) {
-  if (count < 1 || count > maxMixBuses || e->frames.load())
-    return false;
-  e->busCount = count;
-  return true;
-}
-bool setBusGain(Engine *e, int bus, float value) {
-  if (bus < 0 || bus >= e->busCount || !std::isfinite(value) || value < 0 ||
-      value > 1)
-    return false;
-  e->buses[bus].target.store(value, std::memory_order_relaxed);
-  return true;
-}
-float busPeak(Engine *e, int bus) {
-  return bus >= 0 && bus < e->busCount ? e->buses[bus].peak.load() : 0;
-}
-// The first input is the remaining system mix. Each following pair belongs
-// to one group of processes excluded from that first tap.
-bool mixBuffers(Engine *e, const AudioBufferList *in, AudioBufferList *out) {
-  float *ol, *orr;
-  int os, n;
-  if (!stereo(out, ol, orr, os, n) || !in || n <= 0)
-    return false;
-  if (e->busCount == 1) {
-    float *l, *r;
-    int s, m;
-    if (!stereo(in, l, r, s, m) || m != n)
-      return false;
-    render(e, l, r, s, ol, orr, os, n);
+  view.left = (float *)first.mData;
+  view.frames = first.mDataByteSize / (sizeof(float) * view.stride);
+  if (view.stride == 2) {
+    view.right = view.left + 1;
     return true;
   }
+  const AudioBuffer &second = list->mBuffers[1];
+  view.right = (float *)second.mData;
+  return view.right && second.mNumberChannels == 1 &&
+         second.mDataByteSize == first.mDataByteSize;
+}
+
+struct BlockMeters {
+  double peak = 0, reduction = 0;
+};
+
+} // namespace
+
+// MARK: Engine
+
+struct DSPEngine {
+  const double sampleRate;
+  const int crossfadeFrames;
+  const Interpolator interpolator;
+
+  // The control thread fills `pending` and sets `pendingReady`. The renderer
+  // takes it when idle and owns `active` and `incoming`.
+  FilterChain active, incoming, pending;
+  std::atomic<bool> pendingReady{false};
+  int settleRemaining = 0, crossfadeRemaining = 0;
+
+  Limiter limiter;
+  PeakMeter meter;
+
+  int busCount = 1;
+  MixBus buses[DSPMaxMixBuses];
+  SpectrumBuffer spectrum;
+
+  std::atomic<unsigned long long> frames{0}, errors{0}, discontinuities{0};
+  std::atomic<float> heldPeak{0}, reduction{0}, intervalPeak{0};
+  double expectedInputTime = 0, expectedOutputTime = 0;
+  bool haveTimestamps = false;
+
+  explicit DSPEngine(double rate)
+      : sampleRate(rate), crossfadeFrames(int(rate * kCrossfadeSeconds)),
+        limiter(rate) {}
+
+  void takePendingChain() {
+    incoming = pending;
+    int shared = incoming.inheritUnchangedState(active);
+    pendingReady.store(false, std::memory_order_release);
+    // A changed cascade first processes live input off-mix. Never copy
+    // unrelated delay state into a different pole pair.
+    settleRemaining = shared < incoming.bandCount ? incoming.settleFrames : 0;
+    crossfadeRemaining = crossfadeFrames;
+  }
+
+  StereoFrame process(StereoFrame input) {
+    if (!crossfadeRemaining && pendingReady.load(std::memory_order_acquire))
+      takePendingChain();
+    StereoFrame filtered = active.process(input);
+    double ceiling = active.ceiling;
+    if (crossfadeRemaining) {
+      StereoFrame next = incoming.process(input);
+      if (settleRemaining > 0) {
+        --settleRemaining;
+      } else {
+        // Use the stricter ceiling while both chains are audible.
+        if (incoming.ceiling > 0 && (ceiling == 0 || incoming.ceiling < ceiling))
+          ceiling = incoming.ceiling;
+        double w = double(--crossfadeRemaining) / crossfadeFrames;
+        w = w * w * (3 - 2 * w);
+        for (int ch = 0; ch < kChannels; ch++)
+          filtered.channel[ch] =
+              filtered.channel[ch] * w + next.channel[ch] * (1 - w);
+        if (!crossfadeRemaining)
+          active = incoming;
+      }
+    }
+    StereoFrame output = limiter.process(filtered, ceiling, interpolator);
+    meter.add(output, interpolator);
+    return output;
+  }
+};
+
+namespace {
+
+void renderBlock(DSPEngine *e, const float *left, const float *right,
+                 int inputStride, float *outLeft, float *outRight,
+                 int outputStride, int count, BlockMeters &meters) {
+  // The very first chain starts immediately, without a crossfade.
+  if (e->frames.load() == 0 && e->pendingReady.load()) {
+    e->active = e->pending;
+    e->pendingReady.store(false);
+  }
+  for (int i = 0; i < count; i++) {
+    StereoFrame input{{left[i * inputStride], right[i * inputStride]}};
+    for (double &value : input.channel)
+      if (!std::isfinite(value))
+        value = 0;
+    StereoFrame output = e->process(input);
+    outLeft[i * outputStride] = output.channel[0];
+    outRight[i * outputStride] = output.channel[1];
+    meters.peak = std::max(meters.peak, std::max(std::abs(output.channel[0]),
+                                                 std::abs(output.channel[1])));
+    meters.reduction = std::max(meters.reduction, e->limiter.reduction());
+  }
+  e->spectrum.push(outLeft, outRight, outputStride, count);
+  e->frames.fetch_add(count);
+}
+
+void publishMeters(DSPEngine *e, const BlockMeters &meters) {
+  // Only the renderer raises the interval peak. The UI only resets it to zero.
+  if (meters.peak > e->intervalPeak.load(std::memory_order_relaxed))
+    e->intervalPeak.store(float(meters.peak), std::memory_order_relaxed);
+  e->heldPeak.store(e->meter.held);
+  e->reduction.store(meters.reduction);
+}
+
+bool mixBuses(DSPEngine *e, const AudioBufferList *in, const StereoView &out) {
   struct Channel {
     const float *data;
     int stride;
   };
-  Channel channels[2 * maxMixBuses];
+  const int channelCount = kChannels * e->busCount;
+  Channel channels[kChannels * DSPMaxMixBuses];
   int count = 0;
   for (unsigned b = 0; b < in->mNumberBuffers; ++b) {
-    const AudioBuffer &buf = in->mBuffers[b];
-    int stride = buf.mNumberChannels;
-    if (stride < 1 || stride > 2 * e->busCount - count || !buf.mData ||
-        buf.mDataByteSize != size_t(n) * stride * sizeof(float))
+    const AudioBuffer &buffer = in->mBuffers[b];
+    int stride = buffer.mNumberChannels;
+    if (stride < 1 || stride > channelCount - count || !buffer.mData ||
+        buffer.mDataByteSize != size_t(out.frames) * stride * sizeof(float))
       return false;
     for (int i = 0; i < stride; i++)
-      channels[count++] = {(const float *)buf.mData + i, stride};
+      channels[count++] = {(const float *)buffer.mData + i, stride};
   }
-  if (count != e->busCount * 2)
+  if (count != channelCount)
     return false;
-  float peak[maxMixBuses]{};
-  bool initial = e->frames.load() == 0;
+
+  float peaks[DSPMaxMixBuses]{};
+  bool firstCallback = e->frames.load() == 0;
   for (int b = 0; b < e->busCount; ++b)
-    e->buses[b].prepare(e->fadeLength, initial);
-  constexpr int block = 256;
-  float mix[2 * block];
-  for (int offset = 0; offset < n; offset += block) {
-    int len = std::min(block, n - offset);
-    for (int i = 0; i < len; ++i) {
-      Frame sum{};
+    e->buses[b].beginCallback(e->crossfadeFrames, firstCallback);
+
+  constexpr int blockFrames = 256;
+  float mix[kChannels * blockFrames];
+  BlockMeters meters;
+  for (int offset = 0; offset < out.frames; offset += blockFrames) {
+    int length = std::min(blockFrames, out.frames - offset);
+    for (int i = 0; i < length; ++i) {
+      StereoFrame sum{};
       for (int b = 0; b < e->busCount; b++) {
-        double gain = e->buses[b].advance();
-        for (int j = 0; j < 2; j++) {
-          auto ch = channels[2 * b + j];
-          float sample = ch.data[(offset + i) * ch.stride];
+        double gain = e->buses[b].nextGain();
+        for (int ch = 0; ch < kChannels; ch++) {
+          const Channel &source = channels[kChannels * b + ch];
+          float sample = source.data[(offset + i) * source.stride];
           if (std::isfinite(sample)) {
-            peak[b] = std::max(peak[b], std::abs(sample));
-            sum.v[j] += gain * sample;
+            peaks[b] = std::max(peaks[b], std::abs(sample));
+            sum.channel[ch] += gain * sample;
           }
         }
       }
-      mix[i * 2] = sum.v[0];
-      mix[i * 2 + 1] = sum.v[1];
+      mix[i * 2] = sum.channel[0];
+      mix[i * 2 + 1] = sum.channel[1];
     }
-    render(e, mix, mix + 1, 2, ol + offset * os, orr + offset * os, os, len);
+    renderBlock(e, mix, mix + 1, 2, out.left + offset * out.stride,
+                out.right + offset * out.stride, out.stride, length, meters);
   }
+  publishMeters(e, meters);
   for (int b = 0; b < e->busCount; b++)
-    e->buses[b].peak.store(peak[b]);
+    e->buses[b].peak.store(peaks[b]);
   return true;
 }
-static OSStatus io(AudioDeviceID, const AudioTimeStamp *,
-                   const AudioBufferList *in, const AudioTimeStamp *inputTime,
-                   AudioBufferList *out, const AudioTimeStamp *outputTime,
-                   void *context) {
-  auto *e = (Engine *)context;
-  if (mixBuffers(e, in, out)) {
-    auto &first = out->mBuffers[0];
-    int n = first.mDataByteSize / (sizeof(float) * first.mNumberChannels);
-    if (inputTime && outputTime &&
-        (inputTime->mFlags & outputTime->mFlags &
-         kAudioTimeStampSampleTimeValid)) {
-      if (e->haveTimestamps &&
-          (fabs(inputTime->mSampleTime - e->expectedInput) > .5 ||
-           fabs(outputTime->mSampleTime - e->expectedOutput) > .5))
-        e->discontinuities.fetch_add(1, std::memory_order_relaxed);
-      e->expectedInput = inputTime->mSampleTime + n;
-      e->expectedOutput = outputTime->mSampleTime + n;
-      e->haveTimestamps = true;
-    } else
-      e->haveTimestamps = false;
 
-  } else {
-    e->errors.fetch_add(1);
-    if (out)
-      for (unsigned i = 0; i < out->mNumberBuffers; i++) {
-        auto &b = out->mBuffers[i];
-        if (b.mData)
-          memset(b.mData, 0, b.mDataByteSize);
-      }
+void trackTimestamps(DSPEngine *e, const AudioTimeStamp *inputTime,
+                     const AudioTimeStamp *outputTime, int frames) {
+  bool valid = inputTime && outputTime &&
+               (inputTime->mFlags & outputTime->mFlags &
+                kAudioTimeStampSampleTimeValid);
+  if (!valid) {
+    e->haveTimestamps = false;
+    return;
   }
+  if (e->haveTimestamps &&
+      (std::fabs(inputTime->mSampleTime - e->expectedInputTime) > .5 ||
+       std::fabs(outputTime->mSampleTime - e->expectedOutputTime) > .5))
+    e->discontinuities.fetch_add(1, std::memory_order_relaxed);
+  e->expectedInputTime = inputTime->mSampleTime + frames;
+  e->expectedOutputTime = outputTime->mSampleTime + frames;
+  e->haveTimestamps = true;
+}
+
+void silence(AudioBufferList *list) {
+  if (!list)
+    return;
+  for (unsigned i = 0; i < list->mNumberBuffers; i++) {
+    AudioBuffer &buffer = list->mBuffers[i];
+    if (buffer.mData)
+      std::memset(buffer.mData, 0, buffer.mDataByteSize);
+  }
+}
+
+OSStatus deviceIO(AudioDeviceID, const AudioTimeStamp *,
+                  const AudioBufferList *input, const AudioTimeStamp *inputTime,
+                  AudioBufferList *output, const AudioTimeStamp *outputTime,
+                  void *context) {
+  auto *e = static_cast<DSPEngine *>(context);
+  if (!mixBuffers(e, input, output)) {
+    e->errors.fetch_add(1);
+    silence(output);
+    return noErr;
+  }
+  const AudioBuffer &first = output->mBuffers[0];
+  int frames = first.mDataByteSize / (sizeof(float) * first.mNumberChannels);
+  trackTimestamps(e, inputTime, outputTime, frames);
   return noErr;
 }
-OSStatus installRenderer(AudioDeviceID device, Engine *e,
+
+} // namespace
+
+// MARK: C API
+
+DSPEngine *engineCreate(double sampleRate) {
+  if (!std::isfinite(sampleRate) || sampleRate < kMinSampleRate ||
+      sampleRate > kMaxSampleRate)
+    return nullptr;
+  return new DSPEngine(sampleRate);
+}
+
+void engineDelete(DSPEngine *e) { delete e; }
+
+int latencyFrames(DSPEngine *e) { return e->limiter.latency(); }
+
+bool configureEngine(DSPEngine *e, const DSPBiquad *sections, int count,
+                     double leftGain, double rightGain, double ceiling) {
+  if (count < 0 || count > kMaxBands || (count > 0 && !sections))
+    return false;
+  if (!std::isfinite(leftGain) || !std::isfinite(rightGain) ||
+      !std::isfinite(ceiling) || ceiling < 0)
+    return false;
+  if (!std::all_of(sections, sections + count, isFinite))
+    return false;
+  if (e->pendingReady.load(std::memory_order_acquire))
+    return false;
+
+  FilterChain chain{};
+  chain.bandCount = count;
+  chain.channelGain[0] = leftGain;
+  chain.channelGain[1] = rightGain;
+  chain.ceiling = ceiling;
+  for (int i = 0; i < count; ++i)
+    chain.settleFrames =
+        std::max(chain.settleFrames, settleFramesFor(sections[i], e->sampleRate));
+  if (count)
+    std::copy_n(sections, count, chain.coefficients);
+  e->pending = chain;
+  e->pendingReady.store(true, std::memory_order_release);
+  return true;
+}
+
+bool setBusCount(DSPEngine *e, int count) {
+  if (count < 1 || count > DSPMaxMixBuses || e->frames.load())
+    return false;
+  e->busCount = count;
+  return true;
+}
+
+bool setBusGain(DSPEngine *e, int bus, float gain) {
+  if (bus < 0 || bus >= e->busCount || !std::isfinite(gain) || gain < 0 ||
+      gain > 1)
+    return false;
+  e->buses[bus].targetGain.store(gain, std::memory_order_relaxed);
+  return true;
+}
+
+float busPeak(DSPEngine *e, int bus) {
+  return bus >= 0 && bus < e->busCount ? e->buses[bus].peak.load() : 0;
+}
+
+bool mixBuffers(DSPEngine *e, const AudioBufferList *in, AudioBufferList *out) {
+  StereoView output;
+  if (!viewStereo(out, output) || !in || output.frames <= 0)
+    return false;
+  if (e->busCount > 1)
+    return mixBuses(e, in, output);
+  StereoView input;
+  if (!viewStereo(in, input) || input.frames != output.frames)
+    return false;
+  BlockMeters meters;
+  renderBlock(e, input.left, input.right, input.stride, output.left,
+              output.right, output.stride, output.frames, meters);
+  publishMeters(e, meters);
+  return true;
+}
+
+void renderStereo(DSPEngine *e, const float *in, float *out, int frames) {
+  BlockMeters meters;
+  renderBlock(e, in, in + 1, 2, out, out + 1, 2, frames, meters);
+  publishMeters(e, meters);
+}
+
+OSStatus installRenderer(AudioDeviceID device, DSPEngine *e,
                          AudioDeviceIOProcID *callback) {
-  return AudioDeviceCreateIOProcID(device, io, e, callback);
+  return AudioDeviceCreateIOProcID(device, deviceIO, e, callback);
+}
+
+DSPStats readStats(DSPEngine *e) {
+  return {e->frames.load(), e->errors.load(), e->discontinuities.load(),
+          e->heldPeak.load(), e->reduction.load()};
+}
+
+float takeOutputPeak(DSPEngine *e) {
+  return e->intervalPeak.exchange(0, std::memory_order_relaxed);
+}
+
+void enableSpectrum(DSPEngine *e, bool enabled) {
+  SpectrumBuffer &s = e->spectrum;
+  if (enabled)
+    s.readIndex.store(s.writeIndex.load(std::memory_order_acquire),
+                      std::memory_order_release);
+  s.enabled.store(enabled, std::memory_order_release);
+}
+
+bool readSpectrumWindow(DSPEngine *e, float *left, float *right, int count) {
+  SpectrumBuffer &s = e->spectrum;
+  if (!s.enabled.load() || count <= 0 || unsigned(count) > s.capacity / 2)
+    return false;
+  const auto end = s.writeIndex.load(std::memory_order_acquire);
+  if (end - s.readIndex.load(std::memory_order_relaxed) < unsigned(count))
+    return false;
+  const auto start = end - unsigned(count);
+  for (int i = 0; i < count; ++i) {
+    const auto &sample = s.samples[(start + i) % s.capacity];
+    left[i] = sample.left;
+    right[i] = sample.right;
+  }
+  s.readIndex.store(start, std::memory_order_release);
+  return true;
 }

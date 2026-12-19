@@ -37,13 +37,13 @@ private struct NumberEntry: View {
 }
 
 struct Panel: View {
+  static let width: CGFloat = 480
   @ObservedObject var model: Player
   @State private var boosting = false
   @Environment(\.colorScheme) var scheme
   @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
   @Environment(\.colorSchemeContrast) private var contrast
   private var accent: Color { Palette.accent(scheme) }
-  private var kinds: [(String, Band.Kind)] { Player.kinds }
   private func symbol(
     _ name: String, _ label: String, size: CGFloat = 15, action: @escaping () -> Void
   ) -> some View {
@@ -56,17 +56,16 @@ struct Panel: View {
   private var header: some View {
     HStack(spacing: 14) {
       Menu {
-        ForEach(Player.profiles.indices, id: \.self) { i in
-          let (name, profile) = Player.profiles[i]
+        ForEach(Player.headphones, id: \.title) { choice in
           Button {
-            model.setProfile(profile)
+            model.setProfile(choice.profile)
           } label: {
-            if model.settings.profile == profile {
-              Label(name, systemImage: "checkmark")
+            if model.settings.profile == choice.profile {
+              Label(choice.title, systemImage: "checkmark")
             } else {
-              Text(name)
+              Text(choice.title)
             }
-          }.disabled((profile?.bands.count ?? 0) + model.settings.bands.count > 64)
+          }.disabled(!model.fits(choice.profile))
         }
         Divider()
         Button("Import AutoEq…") { importProfile() }
@@ -159,12 +158,17 @@ struct Panel: View {
             Slider(
               value: Binding(
                 get: { Double(model.boost) }, set: { model.setBoost(Int($0.rounded())) }),
-              in: 100...500, step: 1
+              in: Double(Settings.boostRange.lowerBound)...Double(Settings.boostRange.upperBound),
+              step: 1
             ).accessibilityLabel("Boost percentage")
             HStack {
-              Button("100%") { model.setBoost(100) }
+              Button("\(Settings.boostRange.lowerBound)%") {
+                model.setBoost(Settings.boostRange.lowerBound)
+              }
               Spacer()
-              Button("500%") { model.setBoost(500) }
+              Button("\(Settings.boostRange.upperBound)%") {
+                model.setBoost(Settings.boostRange.upperBound)
+              }
             }.buttonStyle(.plain).font(.system(size: 12))
           }.padding(16).frame(width: 236)
             .background(scheme == .dark ? Palette.surface(scheme) : Color.clear)
@@ -197,7 +201,7 @@ struct Panel: View {
       Toggle("Spectrum", isOn: $model.showSpectrum)
       Menu("Scale") {
         Picker("Scale", selection: $model.span) {
-          ForEach([6.0, 12, 24], id: \.self) { span in
+          ForEach(Player.scales, id: \.self) { span in
             Text("±\(Int(span)) dB").tag(span)
           }
         }.pickerStyle(.inline).labelsHidden()
@@ -225,8 +229,8 @@ struct Panel: View {
   private var controls: some View {
     HStack(spacing: 12) {
       Menu {
-        ForEach(Player.presets.indices, id: \.self) { i in
-          Button(Player.presets[i].0) { model.setBands(Player.presets[i].1) }
+        ForEach(Player.presets, id: \.name) { preset in
+          Button(preset.name) { model.setBands(preset.bands) }
         }
       } label: {
         Text(model.preset).font(.system(size: 13, weight: .medium))
@@ -255,11 +259,11 @@ struct Panel: View {
         model.edit(i) { $0.enabled.toggle() }
       }.foregroundStyle(band.enabled ? accent : .secondary)
       Menu {
-        ForEach(kinds.indices, id: \.self) { index in
-          Button(kinds[index].0) { model.edit(i) { $0.kind = kinds[index].1 } }
+        ForEach(Band.Kind.allCases, id: \.self) { kind in
+          Button(kind.title) { model.edit(i) { $0.kind = kind } }
         }
       } label: {
-        Text(kinds.first { $0.1 == band.kind }?.0 ?? "Bell")
+        Text(band.kind.title)
       }
       .menuStyle(.borderlessButton).tint(.primary).frame(width: 85)
       Spacer(minLength: 2)
@@ -269,15 +273,17 @@ struct Panel: View {
       Text("Hz").foregroundStyle(.secondary)
       Spacer(minLength: 2)
       if !band.isPass {
-        NumberEntry(number: band.db, range: -24...24, label: "Gain", width: 42) { v in
+        NumberEntry(number: band.db, range: Band.gainRange, label: "Gain", width: 42) { v in
           model.edit(i) { $0.db = (v * 10).rounded() / 10 }
-          if abs(v) > model.span { model.span = abs(v) > 12 ? 24 : 12 }
+          if abs(v) > model.span {
+            model.span = Player.scales.first { abs(v) <= $0 } ?? Player.scales.last!
+          }
         }
         Text("dB").foregroundStyle(.secondary)
         Spacer(minLength: 2)
       }
       Text("Q").foregroundStyle(.secondary)
-      NumberEntry(number: band.q, range: 0.1...20, label: "Q", width: 37) { v in
+      NumberEntry(number: band.q, range: Band.qRange, label: "Q", width: 37) { v in
         model.edit(i) { $0.q = (v * 100).rounded() / 100 }
       }
       Spacer(minLength: 2)
@@ -340,7 +346,7 @@ struct Panel: View {
       master
       Rectangle().fill(.primary.opacity(0.20)).frame(height: 0.7)
       if model.mixer { appMixer } else { equalizer }
-      if model.output?.uid == "EQMOutputCapture", model.warning == nil {
+      if model.output?.uid == Output.eqMacCaptureUID, model.warning == nil {
         Text("Quit eqMac to enable playback controls.").font(.caption).foregroundStyle(.secondary)
       }
       if let warning = model.warning {
@@ -350,7 +356,7 @@ struct Panel: View {
           symbol("xmark", "Dismiss", size: 11) { model.warning = nil }
         }
       }
-    }.padding(.horizontal, 22).padding(.top, 16).padding(.bottom, 15).frame(width: 480)
+    }.padding(.horizontal, 22).padding(.top, 16).padding(.bottom, 15).frame(width: Self.width)
       .background { glass }
       .tint(accent)
   }

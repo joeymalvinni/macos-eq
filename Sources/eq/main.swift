@@ -8,10 +8,10 @@ private let log = Logger(subsystem: "local.macos-eq.engine", category: "routing"
 func run() throws {
   let args = Array(CommandLine.arguments.dropFirst())
   if let command = args.first,
-    ["flat", "graphic", "import"].contains(command) || Profile.builtIns[command] != nil
+    ["flat", "graphic", "import"].contains(command) || Profile.builtIn(id: command) != nil
   {
     var value = Settings()
-    value.profile = Profile.builtIns[command]
+    value.profile = Profile.builtIn(id: command)
     if command == "graphic" { value.bands = Settings.graphic }
     if command == "import" {
       guard args.count == 2 else { throw Failure("Use import path.txt") }

@@ -7,13 +7,25 @@ final class GlassWindow: NSPanel {
   override func cancelOperation(_ sender: Any?) { (delegate as? Delegate)?.hide() }
 }
 
+/// Where the panel sits relative to the status item and the screen edges.
+private enum PanelPlacement {
+  static let initialHeight: CGFloat = 400
+  /// Space between the menu bar and the top of the panel.
+  static let gap: CGFloat = 7
+  static let screenMargin: CGFloat = 10
+  /// Right inset used when the status item's position is unknown.
+  static let fallbackRightInset: CGFloat = 15
+  /// The panel never starts higher than this below the top of the screen.
+  static let maxMenuBarHeight: CGFloat = 25
+}
+
 @MainActor final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
   let player = Player()
   let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
   let panel = GlassWindow(
-    contentRect: NSRect(x: 0, y: 0, width: 480, height: 400),
+    contentRect: NSRect(x: 0, y: 0, width: Panel.width, height: PanelPlacement.initialHeight),
     styleMask: [.borderless, .fullSizeContentView], backing: .buffered, defer: false)
-  private var contentHeight: CGFloat = 400
+  private var contentHeight = PanelPlacement.initialHeight
   private var monitor: Any?
   private var timer: Timer?
   func applicationDidFinishLaunching(_ notification: Notification) {
@@ -49,9 +61,7 @@ final class GlassWindow: NSPanel {
     timer = poll
     NSWorkspace.shared.notificationCenter.addObserver(
       self, selector: #selector(sleeping), name: NSWorkspace.willSleepNotification, object: nil)
-    if CommandLine.arguments.contains("--resume"),
-      player.output?.uid == "BuiltInHeadphoneOutputDevice"
-    {
+    if CommandLine.arguments.contains("--resume"), player.output?.isBuiltInHeadphones == true {
       player.toggle()
     }
     if !CommandLine.arguments.contains("--background") {
@@ -73,17 +83,25 @@ final class GlassWindow: NSPanel {
     guard let window = item.button?.window, let screen = window.screen ?? NSScreen.main else {
       return
     }
+    typealias P = PanelPlacement
     let frame = screen.visibleFrame
-    let available =
+    let width = Panel.width
+    // The status item's window is usable when it is on this screen's menu bar.
+    let anchored =
       window.frame.width > 1 && window.frame.minY > frame.midY
       && screen.frame.intersects(window.frame)
     let x =
-      available
-      ? min(frame.maxX - 490, max(frame.minX + 10, window.frame.midX - 240)) : frame.maxX - 495
-    let y = (available ? min(screen.frame.maxY - 25, window.frame.minY) : frame.maxY) - 7
+      anchored
+      ? min(
+        frame.maxX - width - P.screenMargin,
+        max(frame.minX + P.screenMargin, window.frame.midX - width / 2))
+      : frame.maxX - width - P.fallbackRightInset
+    let top =
+      anchored ? min(screen.frame.maxY - P.maxMenuBarHeight, window.frame.minY) : frame.maxY
+    let y = top - P.gap
     panel.setFrame(
-      NSRect(x: x.rounded(), y: y - contentHeight, width: 480, height: contentHeight), display: true
-    )
+      NSRect(x: x.rounded(), y: y - contentHeight, width: width, height: contentHeight),
+      display: true)
     panel.invalidateShadow()
   }
   func show() {
@@ -144,7 +162,8 @@ final class GlassWindow: NSPanel {
         }
         let player = Player()
         player.setBands(
-          Player.presets[0].1, select: CommandLine.arguments.contains("--editor") ? 1 : nil)
+          Player.defaultWiredPreset.bands,
+          select: CommandLine.arguments.contains("--editor") ? 1 : nil)
         player.volume = 0.64
         player.canAdjust = true
         let host = NSHostingView(rootView: Panel(model: player).fixedSize())
@@ -187,7 +206,7 @@ final class GlassWindow: NSPanel {
       let source = try AudioClient.list().first(where: { $0.pid == pid })
     else { throw Failure("Missing tone player") }
     let player = Player()
-    guard let output = player.output, output.uid == "BuiltInHeadphoneOutputDevice" else {
+    guard let output = player.output, output.isBuiltInHeadphones else {
       throw Failure("Expected wired output")
     }
     let initial = try AudioEngine.Settings().plan(rate: output.rate)
@@ -225,9 +244,9 @@ final class GlassWindow: NSPanel {
     try check("EQ only")
     player.compare(eq: false)
     try check("Bypass both")
-    for (name, profile) in Player.profiles where profile != nil {
-      player.setProfile(profile)
-      try check(name)
+    for choice in Player.headphones where choice.profile != nil {
+      player.setProfile(choice.profile)
+      try check(choice.title)
     }
     print("\(route.frames) frames, \(route.errors) errors, \(route.discontinuities) gaps")
     guard route.errors == 0, route.discontinuities == 0 else { throw Failure("Routing error") }
@@ -238,7 +257,7 @@ final class GlassWindow: NSPanel {
       let test = try AudioClient.list().first(where: { $0.pid == pid })
     else { throw Failure("Missing test player") }
     let output = try Output.current()
-    guard output.uid == "BuiltInHeadphoneOutputDevice" else {
+    guard output.isBuiltInHeadphones else {
       throw Failure("Expected wired output")
     }
     print(

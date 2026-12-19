@@ -1,11 +1,20 @@
 import DSP
 import Foundation
 
-public struct Band: Codable, Equatable {
-  public enum Kind: String, Codable { case peak, lowShelf, highShelf, lowPass, highPass }
+public struct Band: Codable, Equatable, Sendable {
+  public enum Kind: String, Codable, CaseIterable, Sendable {
+    case peak, lowShelf, highShelf, lowPass, highPass
+  }
+  public static let frequencyRange = 10.0...24000
+  public static let gainRange = -24.0...24
+  public static let qRange = 0.1...20
+  public static let butterworthQ = 0.70710678
+
   public var kind: Kind, hz: Double, db: Double, q: Double, enabled: Bool
+
   public init(
-    _ kind: Kind, _ hz: Double, _ db: Double = 0, _ q: Double = 0.70710678, enabled: Bool = true
+    _ kind: Kind, _ hz: Double, _ db: Double = 0, _ q: Double = Band.butterworthQ,
+    enabled: Bool = true
   ) {
     self.kind = kind
     self.hz = hz
@@ -13,17 +22,38 @@ public struct Band: Codable, Equatable {
     self.q = q
     self.enabled = enabled
   }
-  func section(rate: Double) throws -> Section {
-    guard (10...24000).contains(hz), hz < rate / 2, (-24...24).contains(db), (0.1...20).contains(q)
-    else { throw Failure("Invalid filter at \(hz) Hz for \(rate) Hz") }
+
+  public var isPass: Bool { kind == .lowPass || kind == .highPass }
+
+  /// Checks the band independently of any sample rate.
+  public func validate() throws {
+    guard Self.frequencyRange.contains(hz) else {
+      throw Failure("Filter frequency \(hz) Hz is outside 10 Hz to 24 kHz")
+    }
+    guard Self.gainRange.contains(db) else {
+      throw Failure("Filter gain \(db) dB is outside ±24 dB")
+    }
+    guard Self.qRange.contains(q) else { throw Failure("Filter Q \(q) is outside 0.1 to 20") }
+  }
+
+  /// Whether the filter can be realized at this rate. Bands at or above
+  /// Nyquist are skipped rather than rejected, so profiles stay portable.
+  func isRealizable(rate: Double) -> Bool { hz < rate / 2 }
+
+  /// RBJ Audio EQ Cookbook coefficients.
+  func section(rate: Double) throws -> DSPBiquad {
+    try validate()
+    guard isRealizable(rate: rate) else {
+      throw Failure("Filter at \(hz) Hz is above Nyquist for \(rate) Hz")
+    }
     let w = 2 * Double.pi * hz / rate
     let c = cos(w)
     let alpha = sin(w) / (2 * q)
     let a = pow(10, db / 40)
     func normalized(
       _ b0: Double, _ b1: Double, _ b2: Double, _ a0: Double, _ a1: Double, _ a2: Double
-    ) -> Section {
-      Section(b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0)
+    ) -> DSPBiquad {
+      DSPBiquad(b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0)
     }
     switch kind {
     case .peak:
@@ -43,7 +73,8 @@ public struct Band: Codable, Equatable {
     }
   }
 }
-public struct Profile: Codable, Equatable {
+
+public struct Profile: Codable, Equatable, Sendable {
   public var name: String, source: String, preamp: Double, bands: [Band]
   public init(name: String, source: String, preamp: Double, bands: [Band]) {
     self.name = name
@@ -51,58 +82,74 @@ public struct Profile: Codable, Equatable {
     self.preamp = preamp
     self.bands = bands
   }
-  // Broad approximation to the three 711 traces below 5 kHz. No canal resonance correction.
-  public static var zero3: Profile {
-    Profile(
-      name: "7Hz × Crinacle Zero:3",
-      source: "Boizoff, Harman 2019 v2 approximation • https://freqgraph.com/7hz/zero-3",
-      preamp: -1.4,
-      bands: [
-        Band(.lowShelf, 310, -2.4), Band(.lowShelf, 31, -1.1), Band(.peak, 800, 0.8, 1),
-        Band(.peak, 2200, 1.2, 1.8), Band(.peak, 3450, -1.35, 2),
-      ])
-  }
 }
+
 public struct Settings: Codable, Equatable {
   public var profile: Profile?
   public var bands: [Band] = []
-  /// Software amplitude multiplier, independent of the Mac output volume.
-  public static let maximumBoostPercent = 500
-  public static let maximumTrimDB = 20 * log10(Double(maximumBoostPercent) / 100)
-  public mutating func setBoost(percent: Int) throws {
-    guard (100...Self.maximumBoostPercent).contains(percent) else {
-      throw Failure("Boost must be between 100% and 500%")
-    }
-    trim = 20 * log10(Double(percent) / 100)
-  }
-  public var trim = 0.0, balance = 0.0, muted = false, bypassEQ = false, protection = false
+  /// Session gain in dB, applied after the preamp. Positive values engage the limiter.
+  public var trim = 0.0
+  /// -1 is full left, 1 is full right.
+  public var balance = 0.0
+  public var muted = false
+  public var bypassEQ = false
+  /// Forces the limiter on even when the chain cannot clip.
+  public var protection = false
   public var ceilingDB: Double?
   public var manualPreamp: Double?
+
   public init() {}
+
+  public static let maximumBands = Int(DSPMaxBands)
+  /// Software amplitude multiplier, independent of the Mac output volume.
+  public static let maximumBoostPercent = 500
+  public static let boostRange = 100...maximumBoostPercent
+  public static let maximumTrimDB = 20 * log10(Double(maximumBoostPercent) / 100)
+  public static let trimRange = -24.0...maximumTrimDB
+  public static let preampRange = -96.0...12
+  public static let ceilingRange = -6.0 ... -0.1
+  public static let defaultCeilingDB = -1.1
+  public static let supportedRates = 32000.0...384000
+
   public static var graphic: [Band] {
     [31.25, 62.5, 125, 250, 500, 1000, 2000, 4000, 8000, 16000].map { Band(.peak, $0, 0, 1.414) }
   }
-  public func plan(rate: Double) throws -> Plan {
+
+  public mutating func setBoost(percent: Int) throws {
+    guard Self.boostRange.contains(percent) else {
+      throw Failure(
+        "Boost must be between \(Self.boostRange.lowerBound)% and \(Self.boostRange.upperBound)%")
+    }
+    trim = 20 * log10(Double(percent) / 100)
+  }
+
+  /// Checks everything that does not depend on the sample rate.
+  public func validate() throws {
     let all = (profile?.bands ?? []) + bands
-    guard (32000...384000).contains(rate), all.count <= 64,
-      (-24...Self.maximumTrimDB).contains(trim),
-      (-1...1).contains(balance), (-96...12).contains(manualPreamp ?? 0),
-      (-96...12).contains(profile?.preamp ?? 0), (-6 ... -0.1).contains(ceilingDB ?? -1.1)
-    else { throw Failure("Invalid settings or unsupported sample rate") }
-    let active = all.filter { $0.enabled }
+    guard all.count <= Self.maximumBands else {
+      throw Failure("Too many filters (\(all.count) of \(Self.maximumBands))")
+    }
+    for band in all { try band.validate() }
+    guard Self.trimRange.contains(trim) else { throw Failure("Boost is out of range") }
+    guard (-1...1).contains(balance) else { throw Failure("Balance is out of range") }
+    guard Self.preampRange.contains(manualPreamp ?? 0),
+      Self.preampRange.contains(profile?.preamp ?? 0)
+    else { throw Failure("Preamp must be between -96 and +12 dB") }
+    guard Self.ceilingRange.contains(ceilingDB ?? Self.defaultCeilingDB) else {
+      throw Failure("Limiter ceiling must be between -6 and -0.1 dB")
+    }
+  }
+
+  public func plan(rate: Double) throws -> Plan {
+    guard Self.supportedRates.contains(rate) else {
+      throw Failure("Unsupported sample rate \(rate) Hz")
+    }
+    try validate()
+    let all = (profile?.bands ?? []) + bands
+    let active = all.filter { $0.enabled && $0.isRealizable(rate: rate) }
     let sections = try active.map { try $0.section(rate: rate) }
     let curve = Plan(sections: sections, rate: rate)
-    var peak = 0.0
-    if !sections.isEmpty {
-      for i in 0...2048 { peak = max(peak, curve.response(10 * pow(rate / 20, Double(i) / 2048))) }
-      for band in active {
-        for i in -32...32 {
-          let f = band.hz + Double(i) * min(band.hz, rate / 2 - band.hz) / (64 * max(1, band.q))
-          peak = max(peak, curve.response(f))
-        }
-      }
-      peak = max(peak, curve.response(0))
-    }
+    let peak = sections.isEmpty ? 0 : Self.maximumGain(of: curve, bands: active)
     guard peak < 96 else { throw Failure("Excessive combined filter gain") }
     // Bypass removes filter coloration but preserves the same headroom.
     let pre = manualPreamp ?? min(-peak, profile?.preamp ?? 0)
@@ -111,13 +158,43 @@ public struct Settings: Codable, Equatable {
       sections: bypassEQ ? [] : sections, rate: rate, preamp: pre, left: amp * min(1, 1 - balance),
       right: amp * min(1, 1 + balance),
       protected: protection || trim > 0 || (bypassEQ ? 0 : peak) + pre + trim > 0.00001,
-      ceilingDB: ceilingDB ?? -1.1)
+      ceilingDB: ceilingDB ?? Self.defaultCeilingDB)
+  }
+
+  /// Highest gain of the chain in dB, never below 0: a log sweep from 10 Hz to Nyquist, plus
+  /// a dense probe around each band center where narrow peaks live.
+  private static func maximumGain(of curve: Plan, bands: [Band]) -> Double {
+    let sweepPoints = 2048
+    let probesPerSide = 32
+    let nyquist = curve.rate / 2
+    var peak = max(0, curve.response(0))
+    for i in 0...sweepPoints {
+      peak = max(peak, curve.response(10 * pow(nyquist / 10, Double(i) / Double(sweepPoints))))
+    }
+    for band in bands {
+      for i in -probesPerSide...probesPerSide {
+        let offset =
+          Double(i) * min(band.hz, nyquist - band.hz) / (Double(2 * probesPerSide) * max(1, band.q))
+        peak = max(peak, curve.response(band.hz + offset))
+      }
+    }
+    return peak
   }
 }
+
 public struct Plan {
-  let sections: [Section], rate: Double
+  let sections: [DSPBiquad], rate: Double
   public internal(set) var preamp = 0.0, left = 1.0, right = 1.0, protected = false,
-    ceilingDB = -1.1
+    ceilingDB = Settings.defaultCeilingDB
+
+  /// Linear limiter ceiling, or nil when the limiter is off. Protected plans
+  /// limit at `ceilingDB`. Any active EQ also gets a 0 dBFS safety limiter.
+  public var limiterCeiling: Double? {
+    if protected { return pow(10, ceilingDB / 20) }
+    return sections.isEmpty ? nil : 1
+  }
+
+  /// Magnitude response in dB, excluding preamp and trim.
   public func response(_ frequency: Double) -> Double {
     let w = 2 * Double.pi * frequency / rate
     let c = cos(w)
@@ -131,12 +208,13 @@ public struct Plan {
       v + 10 * log10(power(b.b0, b.b1, b.b2) / power(1, b.a1, b.a2))
     }
   }
-  func apply(_ engine: OpaquePointer) throws {
-    guard
-      configureEngine(
-        engine, sections, Int32(sections.count), left, right,
-        protected ? pow(10, ceilingDB / 20) : (sections.isEmpty ? 0 : 1))
-    else {
+
+  /// Sends the plan to the engine. `limiter: false` renders without dynamics,
+  /// for offline measurement.
+  func apply(_ engine: OpaquePointer, limiter: Bool = true) throws {
+    // The engine treats a ceiling of 0 as "limiter off".
+    let ceiling = limiter ? limiterCeiling ?? 0 : 0
+    guard configureEngine(engine, sections, Int32(sections.count), left, right, ceiling) else {
       throw Failure("Renderer busy, retry after the current transition")
     }
   }

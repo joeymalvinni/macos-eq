@@ -30,7 +30,12 @@ private func string(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector
   return value.takeRetainedValue() as String
 }
 public struct Output: Equatable {
+  public static let builtInHeadphonesUID = "BuiltInHeadphoneOutputDevice"
+  /// eqMac's virtual capture device.
+  public static let eqMacCaptureUID = "EQMOutputCapture"
+
   public let id: AudioObjectID, uid: String, name: String, rate: Double, transport: UInt32
+  public var isBuiltInHeadphones: Bool { uid == Self.builtInHeadphonesUID }
   public static func current() throws -> Output {
     let id = try get(system, kAudioHardwarePropertyDefaultOutputDevice, UInt32(0))
     return try Output(
@@ -90,17 +95,19 @@ public final class Route {
   ) throws {
     guard plan.rate == output.rate else { throw Failure("Sample rate changed") }
     let ids = groups.flatMap { $0 }
-    guard groups.count < Int(maxMixBuses), groups.count == levels.count,
+    guard groups.count < Int(DSPMaxMixBuses), groups.count == levels.count,
       !groups.contains(where: { $0.isEmpty }), Set(ids).count == ids.count, !ids.contains(0),
       levels.allSatisfy({ (0...1).contains($0) })
     else { throw Failure("Invalid mixer configuration") }
     self.groups = groups
     self.output = output
-    guard output.transport != kAudioDeviceTransportTypeVirtual,
-      output.transport != kAudioDeviceTransportTypeAggregate,
-      !output.name.lowercased().contains("eqmac")
-    else { throw Failure("Quit eqMac and select a physical stereo output first.") }
-    engine = engineCreate(output.rate)!
+    guard output.isPhysical else {
+      throw Failure("Quit eqMac and select a physical stereo output first.")
+    }
+    guard let engine = engineCreate(output.rate) else {
+      throw Failure("Unsupported sample rate \(output.rate) Hz")
+    }
+    self.engine = engine
     do {
       let lock = FileManager.default.temporaryDirectory.appendingPathComponent(
         "local.macos-eq.lock")
@@ -109,7 +116,9 @@ public final class Route {
         throw Failure("Volume Control is already running")
       }
       try plan.apply(engine)
-      _ = setBusCount(engine, Int32(groups.count + 1))
+      guard setBusCount(engine, Int32(groups.count + 1)) else {
+        throw Failure("Invalid mixer configuration")
+      }
       for (index, gain) in levels.enumerated() { try setLevel(index, gain) }
       try start(isolatedClient: isolatedClient)
     } catch {

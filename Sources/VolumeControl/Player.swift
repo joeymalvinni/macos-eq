@@ -30,26 +30,41 @@ struct Source: Identifiable, Equatable {
   }
 }
 
+struct Preset {
+  let name: String
+  let bands: [Band]
+}
+
+struct HeadphoneChoice {
+  let title: String
+  let profile: Profile?
+}
+
 @MainActor final class Player: ObservableObject {
-  static let presets: [(String, [Band])] = [
-    (
-      "Warm",
-      [
+  static let presets = [
+    Preset(
+      name: "Warm",
+      bands: [
         Band(.peak, 40, 3.2, 0.65), Band(.peak, 155, 1.3, 1), Band(.peak, 665, -2, 1),
         Band(.peak, 2800, 2.2, 0.9), Band(.peak, 10800, -0.7, 1),
-      ]
-    ),
-    ("Flat", []), ("Bass", [Band(.lowShelf, 85, 4, 0.72), Band(.peak, 160, 0.9, 0.9)]),
-    (
-      "Vocal",
-      [Band(.lowShelf, 120, -1.8, 0.75), Band(.peak, 1250, 2.5, 0.8), Band(.peak, 4300, 1, 1.4)]
-    ),
-    ("Bright", [Band(.lowShelf, 180, -1, 0.75), Band(.highShelf, 4300, 3, 0.7)]),
+      ]),
+    Preset(name: "Flat", bands: []),
+    Preset(name: "Bass", bands: [Band(.lowShelf, 85, 4, 0.72), Band(.peak, 160, 0.9, 0.9)]),
+    Preset(
+      name: "Vocal",
+      bands: [
+        Band(.lowShelf, 120, -1.8, 0.75), Band(.peak, 1250, 2.5, 0.8), Band(.peak, 4300, 1, 1.4),
+      ]),
+    Preset(name: "Bright", bands: [Band(.lowShelf, 180, -1, 0.75), Band(.highShelf, 4300, 3, 0.7)]),
   ]
-  static let profiles: [(String, Profile?)] = [
-    ("7Hz Zero:3", .zero3), ("Moondrop CHU II", .chu2), ("Moondrop CHU III", .chu3),
-    ("No correction", nil),
-  ]
+  /// The default curve for wired headphones on first launch.
+  static let defaultWiredPreset = presets[0]
+  static let noCorrectionTitle = "No correction"
+  static let headphones =
+    Profile.builtIns.map { HeadphoneChoice(title: $0.title, profile: $0.profile) }
+    + [HeadphoneChoice(title: noCorrectionTitle, profile: nil)]
+  /// Graph ranges in ±dB.
+  static let scales: [Double] = [6, 12, 24]
   @Published private(set) var output: Output?
   @Published var volume: Float = 0
   @Published var muted = false
@@ -96,22 +111,28 @@ struct Source: Identifiable, Equatable {
   }
   var rate: Double { output?.rate ?? 44100 }
   var maxHz: Double { min(20000, rate / 2 - 1) }
-  var preset: String { Self.presets.first { $0.1 == settings.bands }?.0 ?? "Custom" }
+  var preset: String { Self.presets.first { $0.bands == settings.bands }?.name ?? "Custom" }
   var profile: String {
-    Self.profiles.first { $0.1 == settings.profile }?.0 ?? settings.profile?.name ?? "No correction"
+    Self.headphones.first { $0.profile == settings.profile }?.title ?? settings.profile?.name
+      ?? Self.noCorrectionTitle
   }
   var boost: Int { Int((100 * pow(10, settings.trim / 20)).rounded()) }
-  var capacity: Int { 64 - (settings.profile?.bands.count ?? 0) }
+  /// Bands the user can still add alongside the current headphone profile.
+  var capacity: Int { Settings.maximumBands - (settings.profile?.bands.count ?? 0) }
+  /// Whether switching to `profile` keeps the total within the engine's band limit.
+  func fits(_ profile: Profile?) -> Bool {
+    (profile?.bands.count ?? 0) + settings.bands.count <= Settings.maximumBands
+  }
   var selectedBand: Band? {
     guard let i = selected, settings.bands.indices.contains(i) else { return nil }
     return settings.bands[i]
   }
   var isWired: Bool {
-    output?.uid == "BuiltInHeadphoneOutputDevice"
-      || (output?.uid == "EQMOutputCapture" && output?.name == "External Headphones (eqMac)")
+    output?.isBuiltInHeadphones == true
+      || (output?.uid == Output.eqMacCaptureUID && output?.name == "External Headphones (eqMac)")
   }
   private var key: String {
-    "curve." + (isWired ? "BuiltInHeadphoneOutputDevice" : (output?.uid ?? "unknown"))
+    "curve." + (isWired ? Output.builtInHeadphonesUID : (output?.uid ?? "unknown"))
   }
 
   private let defaults: UserDefaults?
@@ -121,7 +142,7 @@ struct Source: Identifiable, Equatable {
       defaults?.string(forKey: "menuBarIcon").flatMap(MenuBarIcon.init(rawValue:)) ?? .wave
     showSpectrum = defaults?.object(forKey: "showSpectrum") as? Bool ?? true
     output = try? Output.current()
-    restore()
+    warning = restore()
     refreshVolume()
   }
   func persist() {
@@ -131,15 +152,25 @@ struct Source: Identifiable, Equatable {
     if let data = try? JSONEncoder().encode(copy) { defaults?.set(data, forKey: key) }
     needsSave = false
   }
-  private func restore() {
+  /// Loads the saved curve for the current output. Returns a warning when a
+  /// saved curve exists but cannot be used, so the reset is never silent.
+  private func restore() -> String? {
     var value = Settings()
-    if let data = defaults?.data(forKey: key),
-      let saved = try? JSONDecoder().decode(Settings.self, from: data),
-      (try? saved.plan(rate: rate)) != nil
-    {
-      value = saved
-    } else if isWired {
-      value.bands = Self.presets[0].1
+    var problem: String?
+    var loaded = false
+    if let data = defaults?.data(forKey: key) {
+      do {
+        let saved = try JSONDecoder().decode(Settings.self, from: data)
+        _ = try saved.plan(rate: rate)
+        value = saved
+        loaded = true
+      } catch {
+        problem =
+          "Couldn't load the saved EQ for this output (\(error)). Using defaults. Editing will replace the saved EQ."
+      }
+    }
+    if !loaded && isWired {
+      value.bands = Self.defaultWiredPreset.bands
       value.profile = .zero3
     }
     value.trim = 0
@@ -147,6 +178,7 @@ struct Source: Identifiable, Equatable {
     selected = nil
     try? apply(value, eq: true, iem: true)
     fitCurve()
+    return problem
   }
   func refreshVolume() {
     guard let output, output.isPhysical, let current = try? output.volume() else {
@@ -198,16 +230,18 @@ struct Source: Identifiable, Equatable {
     guard let plan = reference ?? curve else { return }
     let maxDB =
       (0...256).map { abs(plan.response(20 * pow(maxHz / 20, Double($0) / 256))) }.max() ?? 0
-    span = maxDB > 12 ? 24 : maxDB > 6 ? 12 : 6
+    span = Self.scales.first { maxDB <= $0 } ?? Self.scales.last!
   }
   func compare(eq: Bool? = nil, iem: Bool? = nil) {
     do {
       try apply(settings, eq: eq ?? eqEnabled, iem: iem ?? iemEnabled)
     } catch { warning = String(describing: error) }
   }
-  private func change(
+  /// Applies an edit to a copy of the settings. On failure nothing changes,
+  /// `warning` explains why and the result is false.
+  @discardableResult private func change(
     enableEQ: Bool = false, enableIEM: Bool = false, _ block: (inout Settings) throws -> Void
-  ) {
+  ) -> Bool {
     var value = settings
     do {
       try block(&value)
@@ -216,16 +250,18 @@ struct Source: Identifiable, Equatable {
       needsSave = true
       lastSave = Date()
       warning = nil
-    } catch { warning = String(describing: error) }
+      return true
+    } catch {
+      warning = String(describing: error)
+      return false
+    }
   }
   func setProfile(_ profile: Profile?) {
-    change(enableIEM: true) { $0.profile = profile }
-    fitCurve()
+    if change(enableIEM: true, { $0.profile = profile }) { fitCurve() }
   }
   func setBoost(_ percent: Int) { change { try $0.setBoost(percent: percent) } }
   func setBands(_ bands: [Band], select: Int? = nil) {
-    change(enableEQ: true) { $0.bands = bands }
-    guard settings.bands == bands else { return }
+    guard change(enableEQ: true, { $0.bands = bands }) else { return }
     selected = select.flatMap { bands.indices.contains($0) ? $0 : nil }
     fitCurve()
   }
@@ -245,15 +281,13 @@ struct Source: Identifiable, Equatable {
     let f = (hz ?? mid).rounded()
     if !eqEnabled { compare(eq: true) }
     let gain = level.map { $0 - (curve?.response(f) ?? 0) } ?? 0
-    let new = Band(.peak, f, max(-24, min(24, (gain * 10).rounded() / 10)), 1)
+    let new = Band(.peak, f, Band.gainRange.clamp((gain * 10).rounded() / 10), 1)
     let index = settings.bands.count
-    change(enableEQ: true) { $0.bands.append(new) }
-    if settings.bands.indices.contains(index) { selected = index }
+    if change(enableEQ: true, { $0.bands.append(new) }) { selected = index }
   }
   func remove() {
     guard let i = selected, selectedBand != nil else { return }
-    change(enableEQ: true) { $0.bands.remove(at: i) }
-    selected = nil
+    if change(enableEQ: true, { $0.bands.remove(at: i) }) { selected = nil }
   }
   func setLevel(_ id: String, _ value: Float) {
     levels[id] = value
@@ -353,8 +387,10 @@ struct Source: Identifiable, Equatable {
       levels = [:]
       mutedApps = []
       sources = []
-      restore()
-      warning = running ? "Output changed. Processing stopped." : nil
+      let notices = [running ? "Output changed. Processing stopped." : nil, restore()].compactMap {
+        $0
+      }
+      warning = notices.isEmpty ? nil : notices.joined(separator: " ")
     }
     if visible { refreshVolume() }
     if let route {

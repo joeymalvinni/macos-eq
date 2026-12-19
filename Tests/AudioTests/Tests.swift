@@ -134,11 +134,50 @@ final class AudioTests: XCTestCase {
   }
   func testInvalid() throws {
     var s = Settings()
-    for band in [Band(.peak, 24000), Band(.peak, 30, 0, 0), Band(.peak, 30, .nan), Band(.peak, -1)]
-    {
+    for band in [
+      Band(.peak, 24001), Band(.peak, 30, 0, 0), Band(.peak, 30, .nan), Band(.peak, -1),
+      Band(.peak, .nan), Band(.peak, 30, 25),
+    ] {
       s.bands = [band]
       XCTAssertThrowsError(try s.plan(rate: 44100))
+      XCTAssertThrowsError(try s.validate())
     }
+  }
+  func testBandsAboveNyquistAreSkipped() throws {
+    // AutoEq files may include filters that only exist at high sample rates.
+    let text = "Preamp: -1 dB\nFilter 1: ON PK Fc 1000 Hz Gain 3 dB Q 1\nFilter 2: ON PK Fc 22500 Hz Gain 6 dB Q 1"
+    var s = Settings()
+    s.profile = try Profile.autoEQ(name: "Wide", text: text)
+    var presets = Presets()
+    XCTAssertNoThrow(try presets.save(s, named: "Wide"))
+    var audible = Settings()
+    audible.profile = s.profile
+    audible.profile?.bands.removeLast()
+    // 22.5 kHz is above Nyquist at 44.1 kHz, so the band is skipped there.
+    let plan = try s.plan(rate: 44100)
+    let reference = try audible.plan(rate: 44100)
+    XCTAssertEqual(plan.preamp, reference.preamp)
+    XCTAssertEqual(plan.response(1000), reference.response(1000))
+    // At 48 kHz and above it is realizable and applied.
+    for rate in [48000.0, 96000] {
+      XCTAssertNotEqual(
+        try s.plan(rate: rate).response(15000), try audible.plan(rate: rate).response(15000))
+    }
+  }
+  func testEngineRejectsInvalidInput() throws {
+    for rate in [0, -48000, 100, .nan, .infinity, 1e7] { XCTAssertNil(engineCreate(rate)) }
+    let e = try XCTUnwrap(engineCreate(48000))
+    defer { engineDelete(e) }
+    var section = DSPBiquad(b0: 1, b1: 0, b2: 0, a1: 0, a2: 0)
+    XCTAssertFalse(configureEngine(e, &section, 1, .nan, 1, 0))
+    XCTAssertFalse(configureEngine(e, &section, 1, 1, 1, -1))
+    XCTAssertFalse(configureEngine(e, nil, 1, 1, 1, 0))
+    XCTAssertFalse(configureEngine(e, &section, Int32(DSPMaxBands + 1), 1, 1, 0))
+    section.a1 = .infinity
+    XCTAssertFalse(configureEngine(e, &section, 1, 1, 1, 0))
+    section.a1 = 0
+    XCTAssertTrue(configureEngine(e, &section, 1, 1, 1, 0))
+    XCTAssertFalse(configureEngine(e, &section, 1, 1, 1, 0), "busy until the renderer takes it")
   }
   func testLiveChange() throws {
     let engine = engineCreate(48000)!

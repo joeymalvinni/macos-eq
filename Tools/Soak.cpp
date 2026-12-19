@@ -7,7 +7,7 @@ int main() {
   constexpr int n = 256, rate = 44100;
   float in[2 * n], out[2 * n];
   auto e = engineCreate(rate);
-  Section filters[6];
+  DSPBiquad filters[6];
   for (int i = 0; i < 6; i++) {
     double w = 2 * M_PI * (100 << i) / rate, alpha = sin(w) / 2,
            a = pow(10., (i % 2 ? 3 : -3) / 40.), inv = 1 / (1 + alpha / a);

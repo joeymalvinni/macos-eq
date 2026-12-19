@@ -1,6 +1,34 @@
 import Foundation
 
+/// A bundled headphone correction, with a short id for the CLI and a menu title.
+public struct BuiltInProfile: Sendable {
+  public let id: String
+  public let title: String
+  public let profile: Profile
+}
+
 extension Profile {
+  /// Bundled corrections in menu order.
+  public static let builtIns: [BuiltInProfile] = [
+    BuiltInProfile(id: "zero3", title: "7Hz Zero:3", profile: .zero3),
+    BuiltInProfile(id: "chu2", title: "Moondrop CHU II", profile: .chu2),
+    BuiltInProfile(id: "chu3", title: "Moondrop CHU III", profile: .chu3),
+  ]
+  public static func builtIn(id: String) -> Profile? {
+    builtIns.first { $0.id == id }?.profile
+  }
+
+  // Broad approximation to the three 711 traces below 5 kHz. No canal resonance correction.
+  public static var zero3: Profile {
+    Profile(
+      name: "7Hz × Crinacle Zero:3",
+      source: "Boizoff, Harman 2019 v2 approximation • https://freqgraph.com/7hz/zero-3",
+      preamp: -1.4,
+      bands: [
+        Band(.lowShelf, 310, -2.4), Band(.lowShelf, 31, -1.1), Band(.peak, 800, 0.8, 1),
+        Band(.peak, 2200, 1.2, 1.8), Band(.peak, 3450, -1.35, 2),
+      ])
+  }
   // Passive 3.5 mm variants. See AUDIO.md for fit data and target selection.
   public static var chu2: Profile {
     Profile(
@@ -23,7 +51,9 @@ extension Profile {
         Band(.peak, 2240, 1.1, 1.7), Band(.peak, 4900, 2.35, 1.2),
       ])
   }
-  public static var builtIns: [String: Profile] { ["zero3": .zero3, "chu2": .chu2, "chu3": .chu3] }
+
+  /// Parses an AutoEq "ParametricEQ.txt" file. Filters are checked without a
+  /// sample rate. Any above the output's Nyquist frequency are skipped at playback.
   public static func autoEQ(name: String, text: String) throws -> Profile {
     var preamp: Double?
     var bands = [Band]()
@@ -37,7 +67,7 @@ extension Profile {
       let error = Failure("Unsupported AutoEq line: \(line)")
       if tokens[0] == "PREAMP:" {
         guard preamp == nil, tokens.count == 3, tokens[2] == "DB", let db = Double(tokens[1]),
-          (-96...12).contains(db)
+          Settings.preampRange.contains(db)
         else { throw error }
         preamp = db
         continue
@@ -48,7 +78,7 @@ extension Profile {
         tokens[6] == "HZ"
       else { throw error }
       var db = 0.0
-      var q = 0.70710678
+      var q = Band.butterworthQ
       var rest = tokens.dropFirst(7)
       if kind != .highPass && kind != .lowPass {
         guard rest.count >= 3, rest.first == "GAIN", let g = Double(rest.dropFirst().first ?? ""),
@@ -68,10 +98,12 @@ extension Profile {
         throw error
       }
       let band = Band(kind, hz, db, q, enabled: tokens[2] == "ON")
-      _ = try band.section(rate: 96000)
+      try band.validate()
       bands.append(band)
     }
-    guard (1...64).contains(bands.count) else { throw Failure("Expected 1–64 filters") }
+    guard (1...Settings.maximumBands).contains(bands.count) else {
+      throw Failure("Expected 1–\(Settings.maximumBands) filters")
+    }
     return Profile(name: name, source: "AutoEq text", preamp: preamp ?? 0, bands: bands)
   }
 }
@@ -85,7 +117,7 @@ public struct Presets: Codable {
     guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
       throw Failure("Missing preset name")
     }
-    _ = try settings.plan(rate: 96000)
+    try settings.validate()
     var copy = settings
     copy.trim = 0
     copy.muted = false
@@ -96,7 +128,7 @@ public struct Presets: Codable {
     outputs[uid].flatMap { saved[$0] } ?? Settings()
   }
   public func search(_ query: String) -> [Profile] {
-    var catalog = Array(Profile.builtIns.values)
+    var catalog = Profile.builtIns.map(\.profile)
     for profile in saved.values.compactMap({ $0.profile }) where !catalog.contains(profile) {
       catalog.append(profile)
     }

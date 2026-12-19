@@ -69,11 +69,9 @@ extension Settings {
     else { throw Failure("Invalid stereo passage") }
     func measure(_ settings: Settings) throws -> Double {
       let plan = try settings.plan(rate: rate)
-      let engine = engineCreate(rate)!
+      guard let engine = engineCreate(rate) else { throw Failure("Unsupported sample rate") }
       defer { engineDelete(engine) }
-      guard
-        configureEngine(engine, plan.sections, Int32(plan.sections.count), plan.left, plan.right, 0)
-      else { throw Failure("Unable to prepare comparison") }
+      try plan.apply(engine, limiter: false)
       let offset = 2 * Int(latencyFrames(engine))
       let source = stereo + Array(repeating: Float.zero, count: offset)
       var output = source

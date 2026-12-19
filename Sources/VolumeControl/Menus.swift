@@ -35,11 +35,19 @@ import AudioEngine
   }
 }
 
+extension Band.Kind {
+  var title: String {
+    switch self {
+    case .peak: "Bell"
+    case .lowShelf: "Low shelf"
+    case .highShelf: "High shelf"
+    case .lowPass: "Low pass"
+    case .highPass: "High pass"
+    }
+  }
+}
+
 @MainActor extension Player {
-  static let kinds: [(String, Band.Kind)] = [
-    ("Bell", .peak), ("Low shelf", .lowShelf), ("High shelf", .highShelf),
-    ("Low pass", .lowPass), ("High pass", .highPass),
-  ]
   func quickMenu(openMixer: @escaping () -> Void) -> NSMenu {
     let menu = NSMenu()
     menu.command(active ? "Stop Processing" : "Start Processing") { self.toggle() }
@@ -59,11 +67,10 @@ import AudioEngine
       self.compare(iem: !self.iemEnabled)
     }
     menu.group("Headphones") { list in
-      for (name, profile) in Self.profiles {
+      for choice in Self.headphones {
         list.command(
-          name, enabled: (profile?.bands.count ?? 0) + settings.bands.count <= 64,
-          checked: settings.profile == profile
-        ) { self.setProfile(profile) }
+          choice.title, enabled: fits(choice.profile), checked: settings.profile == choice.profile
+        ) { self.setProfile(choice.profile) }
       }
     }
     menu.addItem(.separator())
@@ -98,9 +105,9 @@ import AudioEngine
         self.edit(index) { $0.enabled.toggle() }
       })
     menu.group("Filter Type") { list in
-      for (name, kind) in Self.kinds {
+      for kind in Band.Kind.allCases {
         list.command(
-          name, checked: band.kind == kind,
+          kind.title, checked: band.kind == kind,
           action: withBand {
             self.edit(index) { $0.kind = kind }
           })
@@ -126,7 +133,7 @@ import AudioEngine
     menu.addItem(.separator())
     menu.command("Spectrum", checked: showSpectrum) { self.showSpectrum.toggle() }
     menu.group("Scale") { list in
-      for range in [6.0, 12, 24] {
+      for range in Self.scales {
         list.command("±\(Int(range)) dB", checked: span == range) { self.span = range }
       }
     }

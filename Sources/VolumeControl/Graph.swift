@@ -1,5 +1,6 @@
 import AppKit
 import AudioEngine
+import Carbon.HIToolbox
 import SwiftUI
 
 private func graphRect(_ size: CGSize) -> CGRect {
@@ -88,7 +89,9 @@ final class Plot: NSView {
     rect.midY - (model.curve?.response(f) ?? 0) * rect.height / (2 * model.span)
   }
   private func position(_ b: Band) -> NSPoint {
-    NSPoint(x: x(b.hz), y: min(rect.maxY, max(rect.minY, y(b.hz))))
+    // Bands above the plotted range (e.g. skipped above Nyquist) sit at the right edge.
+    let hz = min(b.hz, model.maxHz)
+    return NSPoint(x: x(hz), y: min(rect.maxY, max(rect.minY, y(hz))))
   }
   private func hit(_ p: NSPoint) -> Int? {
     var best: Int?
@@ -165,14 +168,8 @@ final class Plot: NSView {
     shade.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
     shade.closeSubpath()
     let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-    let blue =
-      dark
-      ? NSColor(srgbRed: 0.34, green: 0.75, blue: 1, alpha: 1)
-      : NSColor(srgbRed: 0, green: 0.48, blue: 1, alpha: 1)
-    let indigo =
-      dark
-      ? NSColor(srgbRed: 0.64, green: 0.65, blue: 1, alpha: 1)
-      : NSColor(srgbRed: 0.37, green: 0.33, blue: 1, alpha: 1)
+    let blue = Palette.curveStart(dark: dark)
+    let indigo = Palette.curveEnd(dark: dark)
     ctx.saveGState()
     ctx.addPath(shade)
     ctx.clip()
@@ -264,7 +261,7 @@ final class Plot: NSView {
     let db = b.db + (level(p.y) - level(drag.start.y)) * (b.kind == .peak ? 1 : 2)
     model.edit(drag.index) {
       $0.hz = hz
-      if !b.isPass { $0.db = max(-24, min(24, (db * 10).rounded() / 10)) }
+      if !b.isPass { $0.db = Band.gainRange.clamp((db * 10).rounded() / 10) }
     }
   }
   override func mouseUp(with event: NSEvent) {
@@ -276,28 +273,21 @@ final class Plot: NSView {
     guard let i = hit(point(event)) else { return }
     model.selected = i
     let change = event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 0.008 : 0.065)
-    model.edit(i) { $0.q = max(0.1, min(20, ($0.q * exp(change) * 100).rounded() / 100)) }
+    model.edit(i) { $0.q = Band.qRange.clamp(($0.q * exp(change) * 100).rounded() / 100) }
   }
   override func keyDown(with event: NSEvent) {
     guard let i = model.selected else { return super.keyDown(with: event) }
     let step = event.modifierFlags.contains(.shift) ? 10.0 : 1
-    switch event.keyCode {
-    case 53: model.selected = nil
-    case 51, 117: model.remove()
-    case 123, 124:
-      model.edit(i) {
-        $0.hz = min(model.maxHz, max(20, $0.hz + (event.keyCode == 123 ? -step : step)))
-      }
-    case 125, 126:
-      model.edit(i) {
-        if !$0.isPass {
-          $0.db = min(24, max(-24, $0.db + (event.keyCode == 125 ? -step : step) / 10))
-        }
-      }
+    switch Int(event.keyCode) {
+    case kVK_Escape: model.selected = nil
+    case kVK_Delete, kVK_ForwardDelete: model.remove()
+    case kVK_LeftArrow, kVK_RightArrow:
+      let delta = Int(event.keyCode) == kVK_LeftArrow ? -step : step
+      model.edit(i) { $0.hz = min(model.maxHz, max(20, $0.hz + delta)) }
+    case kVK_DownArrow, kVK_UpArrow:
+      let delta = (Int(event.keyCode) == kVK_DownArrow ? -step : step) / 10
+      model.edit(i) { if !$0.isPass { $0.db = Band.gainRange.clamp($0.db + delta) } }
     default: super.keyDown(with: event)
     }
   }
-}
-extension Band {
-  var isPass: Bool { kind == .lowPass || kind == .highPass }
 }

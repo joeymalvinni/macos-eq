@@ -8,14 +8,14 @@ final class CurveTests: XCTestCase {
     try await MainActor.run {
       let player = Player(defaults: nil)
       XCTAssertNil(player.selected)
-      player.setBands(Player.presets[0].1)
+      player.setBands(Player.presets[0].bands)
       XCTAssertNil(player.selected)
       player.add(hz: 850, level: 2)
       XCTAssertEqual(player.selectedBand?.hz, 850)
       XCTAssertEqual(try XCTUnwrap(player.curve).response(850), 2, accuracy: 0.06)
       player.remove()
       XCTAssertNil(player.selected)
-      XCTAssertEqual(player.settings.bands, Player.presets[0].1)
+      XCTAssertEqual(player.settings.bands, Player.presets[0].bands)
     }
   }
 
@@ -67,6 +67,41 @@ final class CurveTests: XCTestCase {
       XCTAssertEqual(player.boost, 100)
       XCTAssertEqual(
         try XCTUnwrap(player.curve).left, try player.settings.plan(rate: player.rate).left)
+    }
+  }
+}
+
+final class PlayerFailureTests: XCTestCase {
+  func testFailedEditKeepsSelectionAndReportsWarning() async throws {
+    try await MainActor.run {
+      let player = Player(defaults: nil)
+      player.setProfile(nil)
+      player.setBands([Band(.peak, 1000, 3, 1)], select: 0)
+      // An edit the engine cannot accept must not change the bands or selection.
+      player.setBands([Band(.peak, 1000, 99, 1)], select: nil)
+      XCTAssertEqual(player.selected, 0)
+      XCTAssertEqual(player.settings.bands, [Band(.peak, 1000, 3, 1)])
+      XCTAssertNotNil(player.warning)
+    }
+  }
+
+  func testUnreadableSavedCurveWarnsInsteadOfSilentlyResetting() async throws {
+    try await MainActor.run {
+      let suite = "VolumeControlTests.\(UUID().uuidString)"
+      let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+      defer { defaults.removePersistentDomain(forName: suite) }
+      let probe = Player(defaults: defaults)
+      XCTAssertNil(probe.warning)
+      // Write a curve with an out-of-range gain under every key the player might use.
+      var broken = Settings()
+      broken.bands = [Band(.peak, 1000, 99, 1)]
+      let data = try JSONEncoder().encode(broken)
+      for key in ["curve.\(probe.output?.uid ?? "unknown")", "curve.\(Output.builtInHeadphonesUID)"] {
+        defaults.set(data, forKey: key)
+      }
+      let player = Player(defaults: defaults)
+      XCTAssertTrue(player.warning?.contains("Couldn't load the saved EQ") == true)
+      XCTAssertNotEqual(player.settings.bands, broken.bands)
     }
   }
 }

@@ -19,7 +19,9 @@ extension AudioTests {
   }
   func testBuiltIns() throws {
     XCTAssertEqual(Presets().search("").count, 3)
-    for (name, profile) in Profile.builtIns {
+    for builtIn in Profile.builtIns {
+      let name = builtIn.id
+      let profile = builtIn.profile
       var s = Settings()
       s.profile = profile
       for rate in [44100.0, 48000, 96000] {
